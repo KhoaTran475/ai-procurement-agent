@@ -172,3 +172,73 @@ def list_users(current_user: Dict[str, Any] = Depends(require_role("ADMIN"))):
     return rows
 
 
+class UserStatusUpdate(BaseModel):
+    is_active: bool
+
+
+class UserRoleUpdate(BaseModel):
+    role: str = Field(..., description="Role mới: PURCHASER, MANAGER hoặc ADMIN")
+
+
+class AdminResetPasswordRequest(BaseModel):
+    new_password: str = Field(..., min_length=6, description="Mật khẩu mới tối thiểu 6 ký tự")
+
+
+@router.patch("/users/{user_id}/status", summary="Khóa / mở khóa tài khoản người dùng (ADMIN only)")
+def update_user_status(
+    user_id: int,
+    body: UserStatusUpdate,
+    current_user: Dict[str, Any] = Depends(require_role("ADMIN")),
+):
+    if user_id == current_user["id"] and not body.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể tự khóa tài khoản của chính mình",
+        )
+    rows = execute_sql(
+        "UPDATE users SET is_active = %(active)s WHERE id = %(id)s RETURNING id, email, full_name, role, is_active",
+        {"active": body.is_active, "id": user_id},
+    )
+    if not rows:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng")
+    return rows[0]
+
+
+@router.patch("/users/{user_id}/role", summary="Đổi vai trò người dùng (ADMIN only)")
+def update_user_role(
+    user_id: int,
+    body: UserRoleUpdate,
+    current_user: Dict[str, Any] = Depends(require_role("ADMIN")),
+):
+    allowed_roles = {"PURCHASER", "MANAGER", "ADMIN"}
+    new_role = body.role.strip().upper()
+    if new_role not in allowed_roles:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Role không hợp lệ. Chỉ chấp nhận: {', '.join(sorted(allowed_roles))}",
+        )
+    rows = execute_sql(
+        "UPDATE users SET role = %(role)s WHERE id = %(id)s RETURNING id, email, full_name, role, is_active",
+        {"role": new_role, "id": user_id},
+    )
+    if not rows:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng")
+    return rows[0]
+
+
+@router.post("/users/{user_id}/reset-password", summary="Đặt lại mật khẩu người dùng (ADMIN only)")
+def admin_reset_password(
+    user_id: int,
+    body: AdminResetPasswordRequest,
+    current_user: Dict[str, Any] = Depends(require_role("ADMIN")),
+):
+    new_hash = hash_password(body.new_password)
+    rows = execute_sql(
+        "UPDATE users SET password_hash = %(pwd_hash)s WHERE id = %(id)s RETURNING id, email",
+        {"pwd_hash": new_hash, "id": user_id},
+    )
+    if not rows:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy người dùng")
+    return {"message": "Đặt lại mật khẩu thành công", "user_id": user_id, "email": rows[0]["email"]}
+
+

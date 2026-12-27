@@ -56,6 +56,10 @@ CREATE TABLE inventory_policies (
     max_stock_days      NUMERIC(5,2) NOT NULL DEFAULT 60 CHECK (max_stock_days > 0),
     default_supplier_id BIGINT REFERENCES suppliers(id),
     lead_time_days      INTEGER CHECK (lead_time_days >= 0),
+    abc_class           CHAR(1) CHECK (abc_class IN ('A','B','C')),
+    xyz_class           CHAR(1) CHECK (xyz_class IN ('X','Y','Z')),
+    shelf_life_days     INTEGER CHECK (shelf_life_days IS NULL OR shelf_life_days > 0),
+    order_multiple      INTEGER NOT NULL DEFAULT 1 CHECK (order_multiple >= 1),
     PRIMARY KEY (product_id, location_id)
 );
 
@@ -259,6 +263,7 @@ CREATE TABLE purchase_request_lines (
     unit_price      NUMERIC(14,2) NOT NULL CHECK (unit_price > 0),
     line_value      NUMERIC(16,2) GENERATED ALWAYS AS (qty * unit_price) STORED,
     needed_by_date  DATE NOT NULL,
+    expected_delivery_date DATE,
     is_recommended  BOOLEAN NOT NULL DEFAULT FALSE,
     is_selected     BOOLEAN NOT NULL DEFAULT FALSE,
     score           NUMERIC(5,2),
@@ -330,10 +335,101 @@ CREATE TABLE purchase_orders (
     expected_date   DATE,
     received_date   DATE,
     total_value     NUMERIC(16,2) NOT NULL CHECK (total_value >= 0),
+    currency        CHAR(3) NOT NULL DEFAULT 'USD',
     status          VARCHAR(20) NOT NULL DEFAULT 'CREATED'
                     CHECK (status IN ('CREATED','SENT','PARTIAL','RECEIVED','CLOSED','CANCELLED')),
     source          VARCHAR(20) NOT NULL DEFAULT 'APP'
-                    CHECK (source IN ('APP','IMPORT','SIMULATED'))
+                    CHECK (source IN ('APP','IMPORT','SIMULATED')),
+    notes           TEXT,
+    sent_at         TIMESTAMPTZ,
+    closed_at       TIMESTAMPTZ,
+    created_by      BIGINT REFERENCES users(id),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE purchase_order_lines (
+    id                    BIGSERIAL PRIMARY KEY,
+    po_id                 BIGINT NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    request_id            BIGINT REFERENCES purchase_requests(id),
+    request_line_id       BIGINT REFERENCES purchase_request_lines(id),
+    product_id            BIGINT NOT NULL REFERENCES products(id),
+    location_id           BIGINT NOT NULL REFERENCES locations(id),
+    quote_id              BIGINT REFERENCES supplier_quotes(id),
+    ordered_qty           INTEGER NOT NULL CHECK (ordered_qty > 0),
+    received_good_qty     INTEGER NOT NULL DEFAULT 0 CHECK (received_good_qty >= 0),
+    received_damaged_qty  INTEGER NOT NULL DEFAULT 0 CHECK (received_damaged_qty >= 0),
+    unit_price            NUMERIC(14,2) NOT NULL CHECK (unit_price >= 0),
+    line_total            NUMERIC(16,2) GENERATED ALWAYS AS (ordered_qty * unit_price) STORED,
+    expected_date         DATE,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE goods_receipts (
+    id              BIGSERIAL PRIMARY KEY,
+    grn_number      VARCHAR(30) NOT NULL UNIQUE,
+    po_id           BIGINT NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+    received_date   DATE NOT NULL,
+    received_by     BIGINT REFERENCES users(id),
+    notes           TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE goods_receipt_lines (
+    id              BIGSERIAL PRIMARY KEY,
+    grn_id          BIGINT NOT NULL REFERENCES goods_receipts(id) ON DELETE CASCADE,
+    po_line_id      BIGINT NOT NULL REFERENCES purchase_order_lines(id) ON DELETE CASCADE,
+    product_id      BIGINT NOT NULL REFERENCES products(id),
+    location_id     BIGINT NOT NULL REFERENCES locations(id),
+    good_qty        INTEGER NOT NULL DEFAULT 0 CHECK (good_qty >= 0),
+    damaged_qty     INTEGER NOT NULL DEFAULT 0 CHECK (damaged_qty >= 0),
+    notes           TEXT,
+    CHECK (good_qty + damaged_qty > 0)
+);
+
+-- Giai đoạn 4: Điều chuyển nội bộ, ngân sách tháng theo danh mục, thông báo chủ động
+CREATE TABLE store_transfers (
+    id               BIGSERIAL PRIMARY KEY,
+    transfer_code    VARCHAR(30) NOT NULL UNIQUE,
+    product_id       BIGINT NOT NULL REFERENCES products(id),
+    from_location_id BIGINT NOT NULL REFERENCES locations(id),
+    to_location_id   BIGINT NOT NULL REFERENCES locations(id),
+    qty              INTEGER NOT NULL CHECK (qty > 0),
+    status           VARCHAR(20) NOT NULL DEFAULT 'PROPOSED'
+                     CHECK (status IN ('PROPOSED','APPROVED','COMPLETED','CANCELLED')),
+    reason           TEXT,
+    created_by       BIGINT REFERENCES users(id),
+    approved_by      BIGINT REFERENCES users(id),
+    completed_at     TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (from_location_id <> to_location_id)
+);
+
+CREATE TABLE category_budgets (
+    id            BIGSERIAL PRIMARY KEY,
+    category      VARCHAR(50) NOT NULL,
+    budget_month  CHAR(7) NOT NULL,
+    budget_limit  NUMERIC(16,2) NOT NULL CHECK (budget_limit >= 0),
+    currency      CHAR(3) NOT NULL DEFAULT 'USD',
+    updated_by    BIGINT REFERENCES users(id),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (category, budget_month)
+);
+
+CREATE TABLE notifications (
+    id            BIGSERIAL PRIMARY KEY,
+    notif_type    VARCHAR(30) NOT NULL
+                  CHECK (notif_type IN ('PR_OVERDUE','PO_OVERDUE','CONTRACT_EXPIRING','BUDGET_EXCEEDED')),
+    severity      VARCHAR(10) NOT NULL DEFAULT 'MEDIUM'
+                  CHECK (severity IN ('LOW','MEDIUM','HIGH')),
+    title         VARCHAR(200) NOT NULL,
+    message       TEXT NOT NULL,
+    entity        VARCHAR(50),
+    entity_id     BIGINT,
+    channel       VARCHAR(20) NOT NULL DEFAULT 'IN_APP',
+    delivered     BOOLEAN NOT NULL DEFAULT FALSE,
+    is_read       BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE audit_logs (
@@ -499,6 +595,12 @@ CREATE UNIQUE INDEX uq_pr_option_selected ON purchase_request_options (purchase_
 CREATE UNIQUE INDEX uq_pr_option_recommended ON purchase_request_options (purchase_request_id) WHERE is_recommended;
 CREATE INDEX idx_pr_options_request ON purchase_request_options (purchase_request_id);
 CREATE INDEX idx_pr_option_changes_request ON purchase_request_option_changes (purchase_request_id, changed_at);
+CREATE INDEX idx_po_status_supplier ON purchase_orders (status, supplier_id, order_date DESC);
+CREATE INDEX idx_po_request ON purchase_orders (request_id) WHERE request_id IS NOT NULL;
+CREATE INDEX idx_po_lines_po ON purchase_order_lines (po_id);
+CREATE INDEX idx_po_lines_prod_loc ON purchase_order_lines (product_id, location_id);
+CREATE INDEX idx_grn_po ON goods_receipts (po_id, received_date DESC);
+CREATE INDEX idx_grn_lines_grn ON goods_receipt_lines (grn_id);
 
 
 -- ============================================================

@@ -1,13 +1,16 @@
+
 """API Dashboard theo cửa hàng và phạm vi hiển thị (S4): store-summary & series."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, Field
 
 from backend.core.business_date import get_active_forecast_run
-from backend.core.database import execute_sql
-from backend.core.security import get_current_user
+from backend.core.database import execute_sql, get_db, text
+from backend.core.security import get_current_user, require_role
 from backend.core.settings import get_current_settings_version, get_settings_snapshot
 from backend.core.vn_format import format_vn_number
 from backend.routers.alerts import get_alerts_settings_version
@@ -329,4 +332,200 @@ def list_dashboard_series(
         "items": items,
         "alerts_settings_version": get_alerts_settings_version(),
         "current_settings_version": get_current_settings_version(),
+    }
+
+
+class AdjustInventoryRequest(BaseModel):
+    on_hand: int = Field(..., ge=0, description="Số lượng tồn thực tế mới (>= 0)")
+    reason: str = Field(..., min_length=1, description="Lý do điều chỉnh kiểm kê / demo")
+
+
+@router.get("/inventory", summary="Danh sách sản phẩm tồn kho lọc theo cửa hàng và nhóm hàng")
+def get_inventory_overview(
+    location: Optional[str] = Query(None, description="Mã cửa hàng"),
+    category: Optional[str] = Query(None, description="Nhóm hàng: FOODS, HOBBIES, HOUSEHOLD"),
+    q: Optional[str] = Query(None, description="Tìm theo mã SKU hoặc tên sản phẩm"),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    loc_f = location.strip() if location and location.strip() else None
+    cat_f = category.strip().upper() if category and category.strip() else None
+    q_like = f"%{q.strip()}%" if q and q.strip() else None
+
+    rows = execute_sql(
+        """WITH open_alerts AS (
+               SELECT DISTINCT ON (product_id, location_id)
+                      product_id, location_id, alert_type, severity, details
+               FROM stock_alerts
+               WHERE status = 'OPEN'
+               ORDER BY product_id, location_id, id DESC
+           )
+           SELECT il.product_id, il.location_id,
+                  p.sku_code, p.name AS product_name, p.category, p.unit,
+                  l.code AS store_code, l.name AS store_name,
+                  il.on_hand, il.on_order, il.updated_at,
+                  oa.alert_type, oa.severity, oa.details
+           FROM inventory_levels il
+           JOIN products p ON p.id = il.product_id
+           JOIN locations l ON l.id = il.location_id
+           LEFT JOIN open_alerts oa ON oa.product_id = il.product_id AND oa.location_id = il.location_id
+           WHERE p.is_active = TRUE
+             AND (%(loc)s::text IS NULL OR l.code = %(loc)s)
+             AND (%(cat)s::text IS NULL OR UPPER(p.category) = %(cat)s)
+             AND (%(q)s::text IS NULL OR p.sku_code ILIKE %(q)s OR p.name ILIKE %(q)s)
+           ORDER BY p.category ASC, p.sku_code ASC, l.code ASC""",
+        {"loc": loc_f, "cat": cat_f, "q": q_like},
+    )
+
+    locs = execute_sql("SELECT code, name FROM locations ORDER BY code ASC", {})
+    cats = execute_sql("SELECT DISTINCT category FROM products WHERE is_active = TRUE ORDER BY category ASC", {})
+
+    items: List[Dict[str, Any]] = []
+    total_on_hand = 0
+    total_on_order = 0
+    shortage_count = 0
+    excess_count = 0
+
+    for r in rows:
+        det = _parse_details(r.get("details"))
+        on_hand = int(r["on_hand"] or 0)
+        on_order = int(r["on_order"] or 0)
+        net_inv = on_hand + on_order
+        rop = det.get("reorder_point")
+        atype = str(r["alert_type"]) if r.get("alert_type") else "SAFE"
+        sev = str(r["severity"]) if r.get("severity") else "NONE"
+
+        total_on_hand += on_hand
+        total_on_order += on_order
+        if atype == "SHORTAGE":
+            shortage_count += 1
+        elif atype == "EXCESS":
+            excess_count += 1
+
+        items.append(
+            {
+                "product_id": int(r["product_id"]),
+                "location_id": int(r["location_id"]),
+                "sku_code": r["sku_code"],
+                "product_name": r["product_name"],
+                "category": r["category"],
+                "unit": r.get("unit") or "pcs",
+                "store_code": r["store_code"],
+                "store_name": r["store_name"],
+                "on_hand": on_hand,
+                "on_order": on_order,
+                "net_inventory": net_inv,
+                "reorder_point": round(float(rop), 1) if rop is not None else None,
+                "alert_type": atype,
+                "risk_level": sev,
+                "updated_at": r["updated_at"].isoformat() if hasattr(r["updated_at"], "isoformat") else r["updated_at"],
+            }
+        )
+
+    return {
+        "items": items,
+        "summary": {
+            "total_skus": len(items),
+            "total_on_hand": total_on_hand,
+            "total_on_order": total_on_order,
+            "shortage_count": shortage_count,
+            "excess_count": excess_count,
+        },
+        "locations": locs,
+        "categories": [c["category"] for c in cats],
+    }
+
+
+@router.get("/inventory/history", summary="Lịch sử chỉnh sửa tồn kho thủ công (audit_logs)")
+def get_inventory_adjustment_history(
+    limit: int = Query(50, ge=1, le=200),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    rows = execute_sql(
+        """SELECT al.id, al.created_at,
+                  u.email AS actor_email, u.full_name AS actor_name,
+                  p.sku_code, l.code AS store_code,
+                  al.before_data, al.after_data
+           FROM audit_logs al
+           LEFT JOIN users u ON u.id = al.actor_id
+           LEFT JOIN products p ON p.id = NULLIF(al.after_data->>'product_id', '')::bigint
+           LEFT JOIN locations l ON l.id = NULLIF(al.after_data->>'location_id', '')::bigint
+           WHERE al.action = 'ADJUST_INVENTORY'
+           ORDER BY al.created_at DESC, al.id DESC
+           LIMIT %(limit)s""",
+        {"limit": limit},
+    )
+    items = []
+    for r in rows:
+        before = _parse_details(r.get("before_data"))
+        after = _parse_details(r.get("after_data"))
+        items.append(
+            {
+                "id": int(r["id"]),
+                "created_at": r["created_at"].isoformat() if hasattr(r["created_at"], "isoformat") else r["created_at"],
+                "actor_email": r.get("actor_email") or "Hệ thống",
+                "actor_name": r.get("actor_name") or r.get("actor_email") or "Hệ thống",
+                "sku_code": r.get("sku_code") or f"SKU#{after.get('product_id', '')}",
+                "store_code": r.get("store_code") or f"LOC#{after.get('location_id', '')}",
+                "old_on_hand": before.get("on_hand"),
+                "new_on_hand": after.get("on_hand"),
+                "reason": after.get("reason") or "",
+            }
+        )
+    return {"items": items, "total": len(items)}
+
+
+@router.patch("/inventory/{product_id}/{location_id}", summary="Điều chỉnh thủ công tồn kho on_hand (ADMIN/MANAGER)")
+def adjust_inventory_on_hand(
+    product_id: int,
+    location_id: int,
+    body: AdjustInventoryRequest,
+    current_user: Dict[str, Any] = Depends(require_role("ADMIN", "MANAGER")),
+):
+    clean_reason = body.reason.strip()
+    if not clean_reason:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Lý do điều chỉnh không được để trống.")
+
+    now = dt.datetime.now(dt.timezone.utc)
+    with get_db() as session:
+        cur = session.execute(
+            text("SELECT on_hand, on_order FROM inventory_levels WHERE product_id = %(p)s AND location_id = %(l)s FOR UPDATE"),
+            {"p": product_id, "l": location_id},
+        ).cursor.fetchone()
+        if not cur:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Không tìm thấy dòng tồn kho cho cặp SKU–Kho này.")
+
+        old_on_hand = int(cur["on_hand"])
+        session.execute(
+            text(
+                """UPDATE inventory_levels
+                   SET on_hand = %(oh)s, updated_at = %(now)s
+                   WHERE product_id = %(p)s AND location_id = %(l)s"""
+            ),
+            {"oh": int(body.on_hand), "now": now, "p": product_id, "l": location_id},
+        )
+        session.execute(
+            text(
+                """INSERT INTO audit_logs (actor_type, actor_id, action, entity, entity_id, before_data, after_data, created_at)
+                   VALUES ('USER', %(uid)s, 'ADJUST_INVENTORY', 'inventory_levels', %(p)s, %(before)s::jsonb, %(after)s::jsonb, %(now)s)"""
+            ),
+            {
+                "uid": current_user["id"],
+                "p": product_id,
+                "before": json.dumps({"product_id": product_id, "location_id": location_id, "on_hand": old_on_hand}),
+                "after": json.dumps({"product_id": product_id, "location_id": location_id, "on_hand": int(body.on_hand), "reason": clean_reason}, ensure_ascii=False),
+                "now": now,
+            },
+        )
+
+    from backend.routers.alerts import sync_alert_for_pair
+
+    alert_sync = sync_alert_for_pair(product_id, location_id)
+
+    return {
+        "product_id": product_id,
+        "location_id": location_id,
+        "old_on_hand": old_on_hand,
+        "on_hand": int(body.on_hand),
+        "updated_at": now.isoformat(),
+        "alert_sync": alert_sync,
     }

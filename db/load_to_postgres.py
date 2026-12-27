@@ -41,6 +41,7 @@ DEFAULT_MAX_STOCK = 60
 CURRENCY = "USD"
 
 DATA_TABLES = [
+    "goods_receipt_lines", "goods_receipts", "purchase_order_lines",
     "purchase_request_lines", "purchase_orders", "request_decisions", "purchase_requests",
     "supplier_evaluations", "quote_price_breaks", "supplier_quotes", "demand_history",
     "inventory_levels", "inventory_policies", "products", "locations", "suppliers",
@@ -210,11 +211,12 @@ def load_purchase_history(cur, po, loc, prod, sup, sys_user):
             """INSERT INTO purchase_request_lines(request_id, product_id, location_id,
                    supplier_id, option_type, qty, unit_price, needed_by_date,
                    is_recommended, is_selected, reason)
-               VALUES (%s, %s, %s, %s, 'MANUAL', %s, %s, %s, FALSE, TRUE, %s)""",
+               VALUES (%s, %s, %s, %s, 'MANUAL', %s, %s, %s, FALSE, TRUE, %s) RETURNING id""",
             (req_id, prod[r.item_id], loc[r.store_id], sup[r.supplier_id],
              int(r.qty_ordered), round(float(r.unit_cost), 2), expected,
              f"Chính sách điểm đặt hàng lại (mô phỏng). {r.reason}"),
         )
+        req_line_id = cur.fetchone()[0]
 
         cur.execute(
             """INSERT INTO request_decisions(request_id, actor_id, action, snapshot, created_at)
@@ -224,12 +226,23 @@ def load_purchase_history(cur, po, loc, prod, sup, sys_user):
              order_date),
         )
 
+        po_status = PO_STATUS_MAP.get(r.status, "CREATED")
         cur.execute(
             """INSERT INTO purchase_orders(po_number, request_id, supplier_id, order_date,
-                   expected_date, total_value, status, source)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, 'SIMULATED')""",
+                   expected_date, total_value, currency, status, source)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'SIMULATED') RETURNING id""",
             (po_number, req_id, sup[r.supplier_id], order_date, expected, total,
-             PO_STATUS_MAP.get(r.status, "CREATED")),
+             CURRENCY, po_status),
+        )
+        po_id = cur.fetchone()[0]
+
+        cur.execute(
+            """INSERT INTO purchase_order_lines(po_id, request_id, request_line_id, product_id,
+                   location_id, ordered_qty, received_good_qty, received_damaged_qty, unit_price, expected_date)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 0, %s, %s)""",
+            (po_id, req_id, req_line_id, prod[r.item_id], loc[r.store_id],
+             int(r.qty_ordered), int(r.qty_ordered) if po_status == "RECEIVED" else 0,
+             round(float(r.unit_cost), 2), expected),
         )
 
 

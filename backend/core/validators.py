@@ -601,7 +601,7 @@ def resolve_sku_and_location(
 
     norm_p = re.sub(r"[\s-]+", "_", raw_p).upper()
     p_rows = execute_sql(
-        """SELECT id, sku_code, name
+        """SELECT id, sku_code, name, is_active
            FROM products
            WHERE id::text = %(p)s OR UPPER(sku_code) = UPPER(%(p)s) OR UPPER(sku_code) = %(np)s
            LIMIT 1""",
@@ -616,8 +616,18 @@ def resolve_sku_and_location(
             },
             None,
         )
-    p_id = int(p_rows[0]["id"])
     sku_code = str(p_rows[0]["sku_code"])
+    if p_rows[0].get("is_active") is False:
+        return (
+            {
+                "error": "SKU_INACTIVE",
+                "product_id": raw_p,
+                "sku_code": sku_code,
+                "message": f"Sản phẩm '{sku_code}' đã ngừng kinh doanh (is_active=false).",
+            },
+            None,
+        )
+    p_id = int(p_rows[0]["id"])
     p_name = str(p_rows[0]["name"])
 
     valid_loc_rows = execute_sql("SELECT id, code FROM locations ORDER BY id ASC", {})

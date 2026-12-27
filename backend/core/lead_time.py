@@ -59,7 +59,8 @@ def _get_valid_quote_for_supplier(
                   s.code AS supplier_code, s.name AS supplier_name
            FROM supplier_quotes sq
            JOIN suppliers s ON s.id = sq.supplier_id
-           WHERE sq.product_id = %(p)s
+           WHERE s.is_active = TRUE
+             AND sq.product_id = %(p)s
              AND (sq.location_id = %(l)s OR sq.location_id IS NULL)
              AND sq.supplier_id = %(sid)s
              AND sq.valid_from <= %(d)s
@@ -85,18 +86,18 @@ def resolve_lead_time(
 
     pol_rows = execute_sql(
         """SELECT ip.lead_time_days AS policy_lead_time_days,
-                  ip.default_supplier_id,
+                  s.id AS active_supplier_id,
                   s.code AS supplier_code,
                   s.name AS supplier_name,
                   s.lead_time_days AS supplier_lead_time_days
            FROM inventory_policies ip
-           LEFT JOIN suppliers s ON s.id = ip.default_supplier_id
+           LEFT JOIN suppliers s ON s.id = ip.default_supplier_id AND s.is_active = TRUE
            WHERE ip.product_id = %(p)s AND ip.location_id = %(l)s
            LIMIT 1""",
         {"p": int(product_id), "l": int(location_id)},
     )
     pol = pol_rows[0] if pol_rows else None
-    def_sup_id = pol.get("default_supplier_id") if pol else None
+    def_sup_id = pol.get("active_supplier_id") if pol else None
 
     if def_sup_id is not None:
         q = _get_valid_quote_for_supplier(int(product_id), int(location_id), int(def_sup_id), eff_date)
@@ -155,6 +156,7 @@ def check_policy_consistency(
            JOIN products p ON p.id = ip.product_id
            JOIN locations l ON l.id = ip.location_id
            LEFT JOIN suppliers s ON s.id = ip.default_supplier_id
+           WHERE p.is_active = TRUE
            ORDER BY p.sku_code, l.code"""
     )
 
@@ -172,11 +174,13 @@ def check_policy_consistency(
         )
         if q is None:
             any_q = execute_sql(
-                """SELECT id FROM supplier_quotes
-                   WHERE product_id = %(p)s
-                     AND (location_id = %(l)s OR location_id IS NULL)
-                     AND valid_from <= %(d)s
-                     AND (valid_to IS NULL OR valid_to >= %(d)s)
+                """SELECT sq.id FROM supplier_quotes sq
+                   JOIN suppliers s ON s.id = sq.supplier_id
+                   WHERE s.is_active = TRUE
+                     AND sq.product_id = %(p)s
+                     AND (sq.location_id = %(l)s OR sq.location_id IS NULL)
+                     AND sq.valid_from <= %(d)s
+                     AND (sq.valid_to IS NULL OR sq.valid_to >= %(d)s)
                    LIMIT 1""",
                 {"p": pid, "l": lid, "d": eff_date},
             )
@@ -319,7 +323,8 @@ def _load_valid_quotes_with_breaks(product_id: int, location_id: int, eff_date: 
                ORDER BY supplier_id, period_end DESC
            ) se ON se.supplier_id = sq.supplier_id
            LEFT JOIN quote_price_breaks qpb ON qpb.quote_id = sq.id
-           WHERE sq.product_id = %(p)s
+           WHERE s.is_active = TRUE
+             AND sq.product_id = %(p)s
              AND (sq.location_id = %(l)s OR sq.location_id IS NULL)
              AND sq.valid_from <= %(d)s
              AND (sq.valid_to IS NULL OR sq.valid_to >= %(d)s)
@@ -895,7 +900,7 @@ def preload_scan_cache(
                 """SELECT il.product_id, il.location_id, il.on_hand, il.on_order,
                           p.sku_code, l.code AS store_code,
                           ip.safety_days, ip.target_cover_days, ip.max_stock_days,
-                          ip.default_supplier_id, ip.lead_time_days AS policy_lead_time_days,
+                          s.id AS default_supplier_id, ip.lead_time_days AS policy_lead_time_days,
                           s.code AS def_supplier_code, s.name AS def_supplier_name,
                           s.lead_time_days AS def_supplier_lt,
                           ss.forecast_method, ss.data_status, ss.history_days, ss.lag_days
@@ -903,8 +908,9 @@ def preload_scan_cache(
                    JOIN products p ON p.id = il.product_id
                    JOIN locations l ON l.id = il.location_id
                    LEFT JOIN inventory_policies ip ON ip.product_id = il.product_id AND ip.location_id = il.location_id
-                   LEFT JOIN suppliers s ON s.id = ip.default_supplier_id
+                   LEFT JOIN suppliers s ON s.id = ip.default_supplier_id AND s.is_active = TRUE
                    LEFT JOIN series_state ss ON ss.product_id = il.product_id AND ss.location_id = il.location_id
+                   WHERE p.is_active = TRUE
                    ORDER BY il.product_id, il.location_id"""
             )
         ).cursor.fetchall()
@@ -942,7 +948,8 @@ def preload_scan_cache(
                        ORDER BY supplier_id, period_end DESC
                    ) se ON se.supplier_id = sq.supplier_id
                    LEFT JOIN quote_price_breaks qpb ON qpb.quote_id = sq.id
-                   WHERE sq.valid_from <= %(d)s
+                   WHERE s.is_active = TRUE
+                     AND sq.valid_from <= %(d)s
                      AND (sq.valid_to IS NULL OR sq.valid_to >= %(d)s)
                    ORDER BY sq.product_id, sq.supplier_id, (sq.location_id IS NULL) ASC,
                             sq.valid_from DESC, sq.id DESC, qpb.min_qty ASC"""
@@ -951,7 +958,22 @@ def preload_scan_cache(
         ).cursor.fetchall()
 
         existing_alerts = session.execute(
-            text("SELECT id, product_id, location_id FROM stock_alerts WHERE status = 'OPEN'")
+            text(
+                """SELECT id, product_id, location_id, status
+                   FROM stock_alerts
+                   WHERE status IN ('OPEN', 'IN_REVIEW')
+                   ORDER BY id ASC"""
+            )
+        ).cursor.fetchall()
+
+        dismissed_rows = session.execute(
+            text(
+                """SELECT DISTINCT ON (product_id, location_id)
+                          id, product_id, location_id, alert_type, severity, details
+                   FROM stock_alerts
+                   WHERE status = 'DISMISSED'
+                   ORDER BY product_id, location_id, id DESC"""
+            )
         ).cursor.fetchall()
 
     pairs_map: Dict[tuple[int, int], Dict[str, Any]] = {}
@@ -969,6 +991,10 @@ def preload_scan_cache(
         (int(a["product_id"]), int(a["location_id"])): int(a["id"])
         for a in existing_alerts
     }
+    dismissed_alerts_map: Dict[tuple[int, int], Dict[str, Any]] = {
+        (int(d["product_id"]), int(d["location_id"])): dict(d)
+        for d in dismissed_rows
+    }
 
     return {
         "business_date": eff_date,
@@ -979,6 +1005,8 @@ def preload_scan_cache(
         "forecasts": forecasts_by_pair,
         "quotes_by_product": quotes_by_product,
         "open_alerts": open_alerts_map,
+        "dismissed_alerts": dismissed_alerts_map,
+        "has_in_review": any(a.get("status") == "IN_REVIEW" for a in existing_alerts),
     }
 
 
@@ -1056,11 +1084,20 @@ def resolve_order_option(
     else:
         ensure_policy_lead_time_schema()
         meta_rows = execute_sql(
-            "SELECT p.sku_code, l.code AS store_code FROM products p, locations l WHERE p.id = %(p)s AND l.id = %(l)s LIMIT 1",
+            "SELECT p.sku_code, p.is_active, l.code AS store_code FROM products p, locations l WHERE p.id = %(p)s AND l.id = %(l)s LIMIT 1",
             {"p": p_id, "l": l_id},
         )
         sku_code = str(meta_rows[0]["sku_code"]) if meta_rows else ""
         store_code = str(meta_rows[0]["store_code"]) if meta_rows else ""
+        if meta_rows and meta_rows[0].get("is_active") is False:
+            return {
+                "error": "SKU_INACTIVE",
+                "product_id": p_id,
+                "location_id": l_id,
+                "sku_code": sku_code,
+                "store_code": store_code,
+                "message": f"Sản phẩm '{sku_code}' đã ngừng kinh doanh (is_active=false).",
+            }
         inv_rows = execute_sql(
             "SELECT on_hand, on_order FROM inventory_levels WHERE product_id = %(p)s AND location_id = %(l)s",
             {"p": p_id, "l": l_id},
@@ -1082,11 +1119,11 @@ def resolve_order_option(
 
         pol_rows = execute_sql(
             """SELECT ip.safety_days, ip.target_cover_days, ip.max_stock_days,
-                      ip.default_supplier_id, ip.lead_time_days AS policy_lead_time_days,
+                      s.id AS default_supplier_id, ip.lead_time_days AS policy_lead_time_days,
                       s.code AS def_supplier_code, s.name AS def_supplier_name,
                       s.lead_time_days AS def_supplier_lt
                FROM inventory_policies ip
-               LEFT JOIN suppliers s ON s.id = ip.default_supplier_id
+               LEFT JOIN suppliers s ON s.id = ip.default_supplier_id AND s.is_active = TRUE
                WHERE ip.product_id = %(p)s AND ip.location_id = %(l)s
                LIMIT 1""",
             {"p": p_id, "l": l_id},
@@ -1229,7 +1266,8 @@ def resolve_order_option(
                 ORDER BY supplier_id, period_end DESC
             ) se ON se.supplier_id = sq.supplier_id
             LEFT JOIN quote_price_breaks qpb ON qpb.quote_id = sq.id
-            WHERE sq.product_id = %(p)s
+            WHERE s.is_active = TRUE
+              AND sq.product_id = %(p)s
               AND (sq.location_id = %(l)s OR sq.location_id IS NULL)
               AND sq.valid_from <= %(d)s
               AND (sq.valid_to IS NULL OR sq.valid_to >= %(d)s)
@@ -1238,13 +1276,19 @@ def resolve_order_option(
         raw_q_rows = execute_sql(q_sql, {"p": p_id, "l": l_id, "d": eff_date})
         if not raw_q_rows and allow_stale_fallback:
             prior = execute_sql(
-                "SELECT MAX(valid_from) AS latest_from FROM supplier_quotes WHERE product_id = %(p)s AND valid_from <= %(d)s",
+                """SELECT MAX(sq.valid_from) AS latest_from
+                   FROM supplier_quotes sq
+                   JOIN suppliers s ON s.id = sq.supplier_id
+                   WHERE s.is_active = TRUE AND sq.product_id = %(p)s AND sq.valid_from <= %(d)s""",
                 {"p": p_id, "d": eff_date},
             )
             fb_date = str(prior[0]["latest_from"]) if prior and prior[0]["latest_from"] else None
             if not fb_date:
                 any_r = execute_sql(
-                    "SELECT MAX(valid_from) AS latest_from FROM supplier_quotes WHERE product_id = %(p)s",
+                    """SELECT MAX(sq.valid_from) AS latest_from
+                       FROM supplier_quotes sq
+                       JOIN suppliers s ON s.id = sq.supplier_id
+                       WHERE s.is_active = TRUE AND sq.product_id = %(p)s""",
                     {"p": p_id},
                 )
                 fb_date = str(any_r[0]["latest_from"]) if any_r and any_r[0]["latest_from"] else None
@@ -1387,6 +1431,35 @@ def resolve_order_option(
                     data_lead_time_days=data_lt,
                     as_of=biz_date,
                 )
+
+            # Cảnh báo mềm khi đặt theo MOQ vượt nhu cầu thực và đẩy tồn sau nhập vượt ngưỡng dư hàng
+            if plan_qty > raw_plan_qty > 0 and raw_avg_demand > 0:
+                from backend.agent.tools.stock_risk import resolve_excess_thresholds
+
+                eff_med_days, _ = resolve_excess_thresholds(max_stock_days)
+                projected_net = net_inventory + plan_qty
+                projected_dos = round(projected_net / raw_avg_demand, 1)
+                if projected_dos > eff_med_days and float(projected_net) > float(sup_plan["order_up_to"]):
+                    moq_warn = {
+                        "code": "MOQ_EXCEEDS_MAX_STOCK",
+                        "severity": "SOFT",
+                        "contract_value": moq_used,
+                        "actual_value": projected_dos,
+                        "unit": "ngày",
+                        "contract_no": comp.get("contract_no"),
+                        "clause_no": None,
+                        "term_id": None,
+                        "source_chunk_id": None,
+                        "source_quote": None,
+                        "message_vi": (
+                            f"đặt theo MOQ {format_vn_number(moq_used, 0)} đv (nhu cầu thực {format_vn_number(raw_plan_qty, 0)} đv) "
+                            f"đẩy tổng tồn lên {format_vn_number(projected_dos, 1)} ngày (> ngưỡng {int(round(eff_med_days))} ngày)"
+                        ),
+                    }
+                    comp = dict(comp)
+                    comp["checks"] = list(comp.get("checks") or []) + [moq_warn]
+                    if comp.get("status") == "OK":
+                        comp["status"] = "WARN"
 
             discount_unconfirmed = any(
                 c.get("code") == "TERMS_UNCONFIRMED" and "chiết khấu" in str(c.get("message_vi") or "")

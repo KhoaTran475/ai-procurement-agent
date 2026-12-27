@@ -12,6 +12,7 @@ OLLAMA_MODEL = LLM_MODEL
 OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY", "ollama")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
 EMBED_URL = os.getenv("EMBED_URL", "http://localhost:11434/api/embed")
+EMBED_KEEP_ALIVE = os.getenv("EMBED_KEEP_ALIVE", "2m")
 RAG_TOP_K = int(os.getenv("RAG_TOP_K", "5"))
 RAG_MIN_SCORE = float(os.getenv("RAG_MIN_SCORE", "0.52"))
 CONTRACT_STORAGE_DIR = Path(
@@ -54,6 +55,8 @@ DATABASE_URL = get_database_url()
 
 AGENT_MAX_ITERATIONS = int(os.getenv("AGENT_MAX_ITERATIONS", "10"))
 AGENT_TEMPERATURE = float(os.getenv("AGENT_TEMPERATURE", "0.1"))
+AGENT_MAX_OUTPUT_TOKENS = int(os.getenv("AGENT_MAX_OUTPUT_TOKENS", "384"))
+AGENT_MAX_REWRITES = int(os.getenv("AGENT_MAX_REWRITES", "1"))
 LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
 AGENT_RUN_TIMEOUT_SECONDS = float(os.getenv("AGENT_RUN_TIMEOUT_SECONDS", "150"))
 _prod_run_id = os.getenv("PRODUCTION_RUN_ID")

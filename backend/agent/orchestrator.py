@@ -1426,6 +1426,112 @@ def compact_tool_result_for_llm(tool_name: str, result_obj: Any, user_prompt: st
     return json.dumps(result_obj, ensure_ascii=False, default=str)
 
 
+def _resolve_ollama_base_url(raw_url: str) -> str:
+    """Tránh trễ ~2s mỗi kết nối trên Windows khi localhost thử IPv6 ::1 trước IPv4 127.0.0.1."""
+    url = (raw_url or "").strip()
+    if url.startswith("http://localhost:"):
+        return url.replace("http://localhost:", "http://127.0.0.1:", 1)
+    return url
+
+
+def select_tools_for_intent(
+    role_tools: List[Dict[str, Any]],
+    *,
+    audit_intent: bool,
+    contract_intent: bool,
+    sku_present: bool,
+    has_pr_intent: bool,
+    has_supplier_intent: bool,
+    has_forecast_intent: bool,
+    prompt_text: str,
+) -> List[Dict[str, Any]]:
+    """Thu hẹp danh sách schema công cụ gửi vào LLM theo ý định câu hỏi để giảm 50%-70% prompt tokens."""
+    p_low = (prompt_text or "").lower()
+    p_norm = _strip_accents_lower(prompt_text or "")
+
+    if audit_intent:
+        allowed = set(AUDIT_TOOL_NAMES)
+        if "noi dung dieu khoan" in p_norm:
+            allowed.add("search_contract_clauses")
+    elif contract_intent and not sku_present:
+        allowed = {"search_contract_clauses"}
+    elif (
+        not contract_intent
+        and has_forecast_intent
+        and not has_pr_intent
+        and not has_supplier_intent
+        and not any(
+            k in p_low
+            for k in (
+                "tồn",
+                "rủi ro",
+                "thiếu",
+                "hết hàng",
+                "dư",
+                "thừa",
+                "rop",
+                "cảnh báo",
+                "kiểm tra",
+                "hợp đồng",
+                "điều khoản",
+                "phụ lục",
+                "giá trần",
+                "phạt",
+            )
+        )
+    ):
+        allowed = {"get_forecasts_summary"}
+    else:
+        has_contract_kw = contract_intent or any(
+            k in p_low
+            for k in ("hợp đồng", "điều khoản", "phụ lục", "giá trần", "phạt", "cam kết", "thanh toán", "đổi trả", "bất khả kháng")
+        )
+        allowed = {
+            str((t.get("function") or {}).get("name"))
+            for t in role_tools
+            if isinstance(t, dict) and t.get("function")
+        } - set(AUDIT_TOOL_NAMES)
+        if not has_contract_kw:
+            allowed.discard("search_contract_clauses")
+
+    filtered = [
+        t for t in role_tools if str((t.get("function") or {}).get("name")) in allowed
+    ]
+    return filtered or list(role_tools)
+
+
+def prune_system_prompt_for_intent(
+    raw_prompt: str,
+    *,
+    audit_intent: bool,
+    contract_intent: bool,
+    sku_present: bool,
+    prompt_text: str,
+) -> str:
+    """Cắt bỏ các phần hướng dẫn không liên quan tới ý định câu hỏi để giảm thời gian prefill trên GPU nhỏ."""
+    parts = re.split(r"(?=^## Phần \d+\b)", raw_prompt, flags=re.MULTILINE)
+    if len(parts) <= 2:
+        return raw_prompt
+
+    p_low = (prompt_text or "").lower()
+    p_norm = _strip_accents_lower(prompt_text or "")
+    has_contract_kw = contract_intent or any(
+        k in p_low for k in ("hợp đồng", "điều khoản", "phụ lục", "giá trần", "phạt", "cam kết")
+    )
+
+    if audit_intent:
+        drop_prefixes = ("## Phần 2", "## Phần 3", "## Phần 4", "## Phần 5")
+        if "noi dung dieu khoan" not in p_norm:
+            drop_prefixes = drop_prefixes + ("## Phần 6",)
+    elif contract_intent and not sku_present:
+        drop_prefixes = ("## Phần 2", "## Phần 3", "## Phần 4", "## Phần 5", "## Phần 7")
+    else:
+        drop_prefixes = ("## Phần 7",) if has_contract_kw else ("## Phần 6", "## Phần 7")
+
+    kept = [sec for sec in parts if not sec.lstrip().startswith(drop_prefixes)]
+    return "".join(kept).strip()
+
+
 def get_tools_for_role(user_role: Optional[str]) -> List[Dict[str, Any]]:
     """Trả danh sách công cụ gửi cho mô hình; ẩn create_purchase_request với vai trò VIEWER (A5.2)."""
     if str(user_role or "").strip().upper() == "VIEWER":
@@ -1499,7 +1605,7 @@ def run_agent(
     ]
 
     client = OpenAI(
-        base_url=config.OLLAMA_BASE_URL,
+        base_url=_resolve_ollama_base_url(config.OLLAMA_BASE_URL),
         api_key=config.OLLAMA_API_KEY,
         timeout=llm_timeout_s,
         max_retries=0,
@@ -1592,6 +1698,27 @@ def run_agent(
     has_forecast_intent = not contract_intent and any(
         k in p_low_all for k in ["dự báo", "bán", "nhu cầu", "tuần", "tháng", "ngày tới", "cần bao nhiêu", "cần chuẩn bị", "ước lượng"]
     )
+    role_tools = active_tools
+    active_tools = select_tools_for_intent(
+        role_tools,
+        audit_intent=audit_intent,
+        contract_intent=contract_intent,
+        sku_present=bool(sku_match),
+        has_pr_intent=has_pr_intent,
+        has_supplier_intent=has_supplier_intent,
+        has_forecast_intent=has_forecast_intent,
+        prompt_text=prompt,
+    )
+    pruned_base_prompt = prune_system_prompt_for_intent(
+        _load_system_prompt(),
+        audit_intent=audit_intent,
+        contract_intent=contract_intent,
+        sku_present=bool(sku_match),
+        prompt_text=prompt,
+    )
+    system_prompt = _build_business_date_prompt_header(biz_ctx) + viewer_prompt_header + pruned_base_prompt
+    messages[0]["content"] = system_prompt
+    max_out_tokens = max(64, int(getattr(config, "AGENT_MAX_OUTPUT_TOKENS", 384)))
     prereq_map = {
         "get_supplier_quotes": ["get_stock_risk", "get_forecasts_summary"],
         "evaluate_supplier_options": ["get_stock_risk", "get_forecasts_summary", "get_supplier_quotes"],
@@ -1840,6 +1967,7 @@ def run_agent(
                 "model": model_name,
                 "messages": messages,
                 "temperature": 0.0 if force_tool_next else config.AGENT_TEMPERATURE,
+                "max_tokens": max_out_tokens,
             }
             if not is_direct_po:
                 call_kwargs["tools"] = active_tools
@@ -2062,6 +2190,32 @@ def run_agent(
                 ):
                     _exec_and_log("get_forecasts_summary", {})
 
+                # Fast-path khi có ý định lập phiếu: nạp sẵn dự báo + báo giá + đánh giá NCC bằng Python ngay sau get_stock_risk để cắt 3 vòng gọi LLM
+                if (
+                    has_pr_intent
+                    and not is_viewer
+                    and "get_stock_risk" in tools_called
+                    and "evaluate_supplier_options" not in tools_called
+                    and created_pr_code is None
+                    and last_guard_error is None
+                    and last_risk_type != "EXCESS"
+                    and last_risk_level in ("HIGH", "MEDIUM")
+                    and (risk_recommended_qty is not None and risk_recommended_qty > 0)
+                ):
+                    for auto_step in ("get_forecasts_summary", "get_supplier_quotes", "evaluate_supplier_options"):
+                        if auto_step not in tools_called and time.perf_counter() - run_start_t < run_timeout_s:
+                            _exec_and_log(auto_step, {})
+                            if last_guard_error is not None:
+                                break
+                    rec_opt_auto = (last_eval_res or {}).get("recommended_option")
+                    if rec_opt_auto and messages and messages[-1].get("role") == "tool":
+                        messages[-1]["content"] = (
+                            str(messages[-1].get("content") or "")
+                            + f" (Đã nạp đủ dự báo và đánh giá NCC: phương án khuyến nghị {rec_opt_auto}, cần đặt {risk_recommended_qty} đv. "
+                            "Hãy gọi ngay create_purchase_request để lập phiếu Nháp.)"
+                        )
+                        force_tool_next = True
+
                 if _ready_for_final_slot_turn():
                     break
 
@@ -2226,8 +2380,10 @@ def run_agent(
 
                 break
 
-        def _call_llm_final_text(slot_messages: List[Dict[str, Any]]) -> Optional[str]:
+        def _call_llm_final_text(slot_messages: List[Dict[str, Any]], *, is_rewrite: bool = False) -> Optional[str]:
             nonlocal timed_out, timeout_stage
+            if is_rewrite and int(getattr(config, "AGENT_MAX_REWRITES", 1)) <= 0:
+                return None
             for attempt in range(2):
                 elapsed_now = time.perf_counter() - run_start_t
                 if elapsed_now >= run_timeout_s:
@@ -2240,6 +2396,7 @@ def run_agent(
                         model=model_name,
                         messages=slot_messages,
                         temperature=0.0,
+                        max_tokens=max_out_tokens,
                     )
                     _record_llm_usage(resp.usage, "final_slots")
                     return (resp.choices[0].message.content or "").strip()
@@ -2426,7 +2583,6 @@ def run_agent(
                     else:
                         final_answer_first_draft = raw_a1
                         final_answer_validation_errors = list(a_errs_1)
-                        final_answer_rewrites = 1
                         a_retry_prompt = (
                             "Câu trả lời vừa rồi KHÔNG HỢP LỆ vì các lỗi sau:\n"
                             + "\n".join(f"- {e}" for e in a_errs_1)
@@ -2436,7 +2592,9 @@ def run_agent(
                             {"role": "assistant", "content": raw_a1},
                             {"role": "user", "content": a_retry_prompt},
                         ]
-                        raw_a2 = _call_llm_final_text(a_retry_msgs)
+                        raw_a2 = _call_llm_final_text(a_retry_msgs, is_rewrite=True)
+                        if raw_a2 is not None:
+                            final_answer_rewrites = 1
                         if raw_a2 is not None and not timed_out:
                             a_errs_2 = validate_audit_answer(raw_a2, audit_slots, audit_meta, user_prompt=prompt, is_slot_mode=True)
                             rendered_a2, used_a2 = render_slot_answer(raw_a2, audit_slots)
@@ -2524,7 +2682,6 @@ def run_agent(
                         else:
                             final_answer_first_draft = raw_c1
                             final_answer_validation_errors = list(c_errs_1)
-                            final_answer_rewrites = 1
                             has_k5_1 = any(e.startswith("K5:") for e in c_errs_1)
                             topic_hint = ""
                             if has_k5_1 and not latest_contract_res.get("topic_covered", True):
@@ -2545,7 +2702,9 @@ def run_agent(
                                 {"role": "assistant", "content": raw_c1},
                                 {"role": "user", "content": c_retry_prompt},
                             ]
-                            raw_c2 = _call_llm_final_text(c_retry_msgs)
+                            raw_c2 = _call_llm_final_text(c_retry_msgs, is_rewrite=True)
+                            if raw_c2 is not None:
+                                final_answer_rewrites = 1
                             if raw_c2 is not None and not timed_out:
                                 c_errs_2, is_nf_2 = validate_contract_answer(
                                     raw_c2,
@@ -2735,7 +2894,6 @@ def run_agent(
                     else:
                         final_answer_first_draft = raw_attempt_1
                         final_answer_validation_errors = list(errs_1)
-                        final_answer_rewrites = 1
                         retry_prompt = (
                             "Câu trả lời vừa rồi KHÔNG HỢP LỆ vì các lỗi sau:\n"
                             + "\n".join(f"- {e}" for e in errs_1)
@@ -2745,7 +2903,9 @@ def run_agent(
                             {"role": "assistant", "content": raw_attempt_1},
                             {"role": "user", "content": retry_prompt},
                         ]
-                        raw_attempt_2 = _call_llm_final_text(retry_msgs)
+                        raw_attempt_2 = _call_llm_final_text(retry_msgs, is_rewrite=True)
+                        if raw_attempt_2 is not None:
+                            final_answer_rewrites = 1
                         if raw_attempt_2 is not None and not timed_out:
                             errs_2 = validate_slot_answer(
                                 raw_attempt_2,
@@ -3033,7 +3193,6 @@ def run_agent(
                     final_answer_source = "SERVER_TEMPLATE"
                     final_answer_unverified = list(no_tool_m_unv)
                 else:
-                    final_answer_rewrites = 1
                     retry_model_prompt = (
                         "Câu trả lời vừa rồi KHÔNG HỢP LỆ vì các lỗi sau:\n"
                         + "\n".join(f"- {e}" for e in model_errs)
@@ -3045,7 +3204,9 @@ def run_agent(
                         {"role": "assistant", "content": final_answer},
                         {"role": "user", "content": retry_model_prompt},
                     ]
-                    rewritten = _call_llm_final_text(retry_model_msgs)
+                    rewritten = _call_llm_final_text(retry_model_msgs, is_rewrite=True)
+                    if rewritten is not None:
+                        final_answer_rewrites = 1
                     rewritten_errs: List[str] = []
                     if rewritten and not timed_out:
                         rewritten_errs = validate_answer_safety_rules(rewritten, has_created_pr=bool(created_pr_code))

@@ -12,6 +12,26 @@ def _fmt_days(val: float) -> str:
     return (format_vn_number(val, 0) if float(val).is_integer() else format_vn_number(val, 1)) or str(val)
 
 
+def resolve_excess_thresholds(
+    max_stock_days: Optional[float] = 60.0,
+    excess_days_medium: Optional[float] = None,
+    excess_days_high: Optional[float] = None,
+) -> tuple[float, float]:
+    """Tính cặp ngưỡng dư hàng (Trung bình, Cao) có tôn trọng max_stock_days riêng của SKU khi khác mặc định 60."""
+    med_days = float(get_setting("alerts.excess_medium_days") if excess_days_medium is None else excess_days_medium)
+    high_days = float(get_setting("alerts.excess_high_days") if excess_days_high is None else excess_days_high)
+    if (
+        excess_days_medium is None
+        and max_stock_days is not None
+        and float(max_stock_days) > 0
+        and round(float(max_stock_days), 2) != 60.0
+    ):
+        med_days = float(max_stock_days)
+        if excess_days_high is None:
+            high_days = max(med_days + 1.0, round(med_days * 1.5, 1))
+    return med_days, high_days
+
+
 def classify_stock_risk(
     net_inventory: float,
     on_hand: float,
@@ -35,8 +55,7 @@ def classify_stock_risk(
     if net_inventory <= reorder_point * warn_mult:
         return "LOW", "SHORTAGE"
 
-    med_days = float(get_setting("alerts.excess_medium_days") if excess_days_medium is None else excess_days_medium)
-    high_days = float(get_setting("alerts.excess_high_days") if excess_days_high is None else excess_days_high)
+    med_days, high_days = resolve_excess_thresholds(max_stock_days, excess_days_medium, excess_days_high)
     eff_avg = float(avg_demand if raw_avg_demand is None else raw_avg_demand)
     if eff_avg <= 0:
         return ("HIGH", "EXCESS") if net_inventory > 0 else ("NONE", "NONE")
@@ -62,6 +81,7 @@ def _build_risk_reason(
     zero_demand: bool = False,
     excess_days_medium: Optional[float] = None,
     excess_days_high: Optional[float] = None,
+    max_stock_days: Optional[float] = 60.0,
 ) -> Optional[Dict[str, str]]:
     if risk_type == "EXCESS":
         net_txt = format_vn_number(net_inventory, 0) or str(net_inventory)
@@ -70,10 +90,9 @@ def _build_risk_reason(
                 "code": "DOS_GT_HIGH",
                 "text": f"Dư: tổng tồn {net_txt} đv, không có nhu cầu dự báo trong 28 ngày",
             }
-        med_days = float(get_setting("alerts.excess_medium_days") if excess_days_medium is None else excess_days_medium)
-        high_days = float(get_setting("alerts.excess_high_days") if excess_days_high is None else excess_days_high)
+        med_days, high_days = resolve_excess_thresholds(max_stock_days, excess_days_medium, excess_days_high)
         is_high = risk_level == "HIGH"
-        thresh = int(high_days) if is_high else int(med_days)
+        thresh = int(round(high_days)) if is_high else int(round(med_days))
         dos_txt = _fmt_days(days_of_supply) if days_of_supply is not None else "∞"
         out_txt = format_vn_number(order_up_to if order_up_to is not None else 0.0, 1) or "0,0"
         return {
@@ -218,6 +237,7 @@ def get_stock_risk(
         raw_avg_demand=raw_avg_demand,
     )
 
+    eff_med_days, eff_high_days = resolve_excess_thresholds(max_stock_days)
     risk_reason = _build_risk_reason(
         risk_level,
         net_inventory,
@@ -228,6 +248,7 @@ def get_stock_risk(
         days_of_supply=days_of_supply,
         order_up_to=order_up_to,
         zero_demand=zero_demand,
+        max_stock_days=max_stock_days,
     )
     days_until_out = max(0, math.floor(days_of_cover))
     projected_stockout_date = str(ref_date + dt.timedelta(days=days_until_out))
@@ -325,6 +346,8 @@ def get_stock_risk(
         "order_up_to": order_up_to,
         "order_up_to_display": format_vn_number(order_up_to, 1),
         "target_cover_days": target_cover_days,
+        "max_stock_days": max_stock_days,
+        "excess_threshold_days": int(round(eff_high_days if risk_level == "HIGH" else eff_med_days)) if risk_type == "EXCESS" else None,
         "days_of_cover": days_of_cover,
         "days_of_cover_display": format_vn_number(days_of_cover, 1),
         "days_of_supply": days_of_supply,

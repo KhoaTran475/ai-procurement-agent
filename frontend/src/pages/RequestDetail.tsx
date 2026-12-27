@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Edit3,
   RotateCcw,
   Send,
   TrendingUp,
@@ -22,6 +23,8 @@ import {
   approveRequest,
   rejectRequest,
   reviseRequest,
+  cancelRequest,
+  editRequestLine,
 } from '../api/requests'
 import * as contractsApi from '../api/contracts'
 import { getBusinessDate } from '../api/system'
@@ -46,7 +49,7 @@ import {
 import { useAuthStore } from '../store/authStore'
 import type { ComplianceCheck, PurchaseRequestOption, RequestLine } from '../types'
 
-type ActionModalType = 'APPROVE' | 'REJECT' | 'REVISE' | null
+type ActionModalType = 'APPROVE' | 'REJECT' | 'REVISE' | 'CANCEL' | null
 type OptionKey = 'FASTEST' | 'BALANCED' | 'CHEAPEST'
 
 const OPTION_ORDER: OptionKey[] = ['FASTEST', 'BALANCED', 'CHEAPEST']
@@ -74,9 +77,11 @@ const OPTION_LABELS: Record<
 
 const STAMP_BY_STATUS: Record<string, { text: string; cls: string }> = {
   DRAFT: { text: 'NHÁP · CHƯA NỘP', cls: 'stamp stamp-warn' },
+  REVISION_REQUESTED: { text: 'CẦN CHỈNH SỬA', cls: 'stamp stamp-warn' },
   PENDING_APPROVAL: { text: 'NHÁP · CHỜ DUYỆT', cls: 'stamp' },
   APPROVED: { text: 'ĐÃ PHÊ DUYỆT', cls: 'stamp stamp-approved' },
   REJECTED: { text: 'ĐÃ TỪ CHỐI', cls: 'stamp stamp-danger' },
+  CANCELLED: { text: 'ĐÃ HỦY PHIẾU', cls: 'stamp stamp-danger' },
 }
 
 interface DisplayOptionCard {
@@ -178,6 +183,9 @@ export const RequestDetail: React.FC = () => {
   const [actionModal, setActionModal] = useState<ActionModalType>(null)
   const [reason, setReason] = useState('')
   const [reasonError, setReasonError] = useState<string | null>(null)
+  const [editLineOpen, setEditLineOpen] = useState(false)
+  const [editQty, setEditQty] = useState('')
+  const [editLineReason, setEditLineReason] = useState('')
   const [openReasons, setOpenReasons] = useState<Record<string, boolean>>({})
 
   // F2: Modal đổi phương án
@@ -287,24 +295,44 @@ export const RequestDetail: React.FC = () => {
       if (type === 'REJECT') {
         return rejectRequest(requestId, text)
       }
+      if (type === 'CANCEL') {
+        return cancelRequest(requestId, text)
+      }
       return reviseRequest(requestId, text)
     },
-    onSuccess: (_, vars) => {
+    onSuccess: (res, vars) => {
+      const poNo = res?.data?.po_number
       const label =
         vars.type === 'APPROVE'
-          ? 'Đã phê duyệt phiếu đề xuất!'
+          ? poNo
+            ? `Đã phê duyệt phiếu và tự động sinh đơn mua hàng ${poNo}!`
+            : 'Đã phê duyệt phiếu đề xuất!'
           : vars.type === 'REJECT'
             ? 'Đã từ chối phiếu đề xuất!'
-            : 'Đã gửi yêu cầu chỉnh sửa (quay về Nháp)!'
+            : vars.type === 'CANCEL'
+              ? 'Đã hủy phiếu đề xuất và mở lại cảnh báo tồn kho!'
+              : 'Đã gửi yêu cầu chỉnh sửa (quay về Nháp)!'
       toast.success(label)
       setActionModal(null)
       setReason('')
       setReasonError(null)
+      queryClient.invalidateQueries({ queryKey: ['purchase-orders'] })
+      queryClient.invalidateQueries({ queryKey: ['inventory-overview'] })
       refreshDetail()
     },
     onError: (err: any) => {
-      const detail = err?.response?.data?.detail || 'Không thể thực hiện thao tác.'
-      toast.error(typeof detail === 'string' ? detail : 'Có lỗi xảy ra!')
+      const rawDetail = err?.response?.data?.detail
+      const statusCode = err?.response?.status
+      let msg = 'Không thể thực hiện thao tác.'
+      if (typeof rawDetail === 'string' && rawDetail.trim()) {
+        msg = rawDetail.trim()
+      } else if (rawDetail && typeof rawDetail === 'object' && typeof rawDetail.message === 'string') {
+        msg = rawDetail.message
+      } else if (statusCode) {
+        msg = `Lỗi hệ thống (${statusCode}): Không thể phê duyệt phiếu.`
+      }
+      setReasonError(msg)
+      toast.error(msg, { duration: 6000 })
     },
   })
 
@@ -313,6 +341,21 @@ export const RequestDetail: React.FC = () => {
     setReasonError(null)
     setReason(type === 'APPROVE' ? 'Phê duyệt phương án nhà cung cấp khuyến nghị.' : '')
   }
+
+  const editLineMutation = useMutation({
+    mutationFn: ({ lineId, qtyVal, note }: { lineId: number; qtyVal: number; note: string }) =>
+      editRequestLine(requestId, lineId, { qty: qtyVal, reason: note }),
+    onSuccess: () => {
+      toast.success('Đã cập nhật số lượng dòng phiếu!')
+      setEditLineOpen(false)
+      setEditLineReason('')
+      refreshDetail()
+    },
+    onError: (err: any) => {
+      const detail = err?.response?.data?.detail || 'Không thể sửa dòng phiếu.'
+      toast.error(typeof detail === 'string' ? detail : 'Có lỗi xảy ra!')
+    },
+  })
 
   const handleConfirmDecision = (e: React.FormEvent) => {
     e.preventDefault()
@@ -480,10 +523,18 @@ export const RequestDetail: React.FC = () => {
 
   const role = user?.role || 'VIEWER'
   const canSubmit =
-    request.status === 'DRAFT' && (role === 'PURCHASER' || role === 'MANAGER' || role === 'ADMIN')
+    (request.status === 'DRAFT' || request.status === 'REVISION_REQUESTED') &&
+    (role === 'PURCHASER' || role === 'MANAGER' || role === 'ADMIN')
+  const canEditLine =
+    (request.status === 'DRAFT' || request.status === 'REVISION_REQUESTED') &&
+    (role === 'PURCHASER' || role === 'ADMIN') &&
+    request.lines.length > 0
+  const canCancelPr =
+    ['DRAFT', 'REVISION_REQUESTED', 'PENDING_APPROVAL'].includes(request.status) &&
+    (role === 'PURCHASER' || role === 'ADMIN')
   const canDecide =
     request.status === 'PENDING_APPROVAL' && (role === 'MANAGER' || role === 'ADMIN')
-  const hasBottomBarActions = canSubmit || canDecide
+  const hasBottomBarActions = canSubmit || canEditLine || canCancelPr || canDecide
 
   const stampMeta = STAMP_BY_STATUS[request.status] || STAMP_BY_STATUS.DRAFT
   const maxUnitPrice = Math.max(...request.lines.map((l) => Number(l.unit_price) || 1), 1)
@@ -508,6 +559,32 @@ export const RequestDetail: React.FC = () => {
             <Send className="w-3.5 h-3.5" />
           )}
           <span>Nộp duyệt phiếu</span>
+        </button>
+      )}
+
+      {canEditLine && (
+        <button
+          type="button"
+          onClick={() => {
+            setEditQty(String(recommendedLine?.qty || qty || 1))
+            setEditLineReason('')
+            setEditLineOpen(true)
+          }}
+          className={`btn btn-ghost ${fullWidthMobile ? 'flex-1' : ''}`}
+        >
+          <Edit3 className="w-3.5 h-3.5" />
+          <span>Sửa số lượng</span>
+        </button>
+      )}
+
+      {canCancelPr && (
+        <button
+          type="button"
+          onClick={() => openDecisionModal('CANCEL')}
+          className={`btn btn-danger ${fullWidthMobile ? 'flex-1' : ''}`}
+        >
+          <XCircle className="w-3.5 h-3.5" />
+          <span>Hủy phiếu</span>
         </button>
       )}
 
@@ -915,6 +992,35 @@ export const RequestDetail: React.FC = () => {
             {stampMeta.text}
           </div>
         </div>
+
+        {/* Đơn mua hàng (PO) đã tự động sinh từ phiếu duyệt */}
+        {request.linked_pos && request.linked_pos.length > 0 && (
+          <div className="px-4 py-3 border border-low/40 bg-low-soft/40 rounded-sm flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="font-mono text-ink">
+              Đơn mua hàng (PO) đã sinh tự động:{' '}
+              {request.linked_pos.map((po, idx) => (
+                <React.Fragment key={po.id}>
+                  {idx > 0 && ', '}
+                  <Link
+                    to={`/purchase-orders/${po.id}`}
+                    className="font-bold text-brand underline underline-offset-2"
+                  >
+                    {po.po_number}
+                  </Link>{' '}
+                  <Badge variant={po.status.toLowerCase()} className="ml-1">
+                    {po.status}
+                  </Badge>
+                </React.Fragment>
+              ))}
+            </div>
+            <Link
+              to={`/purchase-orders/${request.linked_pos[0].id}`}
+              className="font-mono font-semibold text-brand hover:underline"
+            >
+              Mở đơn mua hàng / Nhập kho →
+            </Link>
+          </div>
+        )}
 
         {/* Ledger Info Grid: 2 cols on <xl, 5 or 6 cols on >=xl */}
         <div
@@ -2222,7 +2328,9 @@ export const RequestDetail: React.FC = () => {
             ? `Đóng dấu phê duyệt phiếu ${request.code}`
             : actionModal === 'REJECT'
               ? `Từ chối phiếu đề xuất ${request.code}`
-              : `Yêu cầu chỉnh sửa phiếu ${request.code}`
+              : actionModal === 'CANCEL'
+                ? `Hủy phiếu đề xuất ${request.code}`
+                : `Yêu cầu chỉnh sửa phiếu ${request.code}`
         }
       >
         <form onSubmit={handleConfirmDecision} className="space-y-4" noValidate>
@@ -2297,6 +2405,57 @@ export const RequestDetail: React.FC = () => {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Modal Sửa số lượng dòng phiếu (EDIT_LINE) */}
+      <Modal
+        isOpen={editLineOpen}
+        onClose={() => setEditLineOpen(false)}
+        title={`Sửa số lượng đặt · ${request.code}`}
+      >
+        <div className="space-y-4 text-xs">
+          <div>
+            <label className="label">Số lượng mới (đv)</label>
+            <input
+              type="number"
+              min={1}
+              value={editQty}
+              onChange={(e) => setEditQty(e.target.value)}
+              className="field font-mono"
+            />
+          </div>
+          <div>
+            <label className="label">Lý do chỉnh sửa *</label>
+            <input
+              type="text"
+              value={editLineReason}
+              onChange={(e) => setEditLineReason(e.target.value)}
+              placeholder="VD: Điều chỉnh số lượng theo sức chứa kho"
+              className="field"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setEditLineOpen(false)} className="btn btn-ghost">
+              Hủy
+            </button>
+            <button
+              type="button"
+              disabled={editLineMutation.isPending || Number(editQty) <= 0 || !editLineReason.trim()}
+              onClick={() => {
+                const targetLine = recommendedLine || request.lines[0]
+                if (!targetLine) return
+                editLineMutation.mutate({
+                  lineId: targetLine.id,
+                  qtyVal: Number(editQty),
+                  note: editLineReason.trim(),
+                })
+              }}
+              className="btn btn-primary"
+            >
+              {editLineMutation.isPending ? 'Đang lưu...' : 'Lưu thay đổi'}
+            </button>
+          </div>
+        </div>
       </Modal>
     </div>
   )

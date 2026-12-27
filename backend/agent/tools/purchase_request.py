@@ -45,6 +45,7 @@ def _ensure_schema_migrations() -> None:
     try:
         with get_db() as session:
             session.execute(text("ALTER TABLE purchase_request_lines ADD COLUMN IF NOT EXISTS score NUMERIC(5,2);"))
+            session.execute(text("ALTER TABLE purchase_request_lines ADD COLUMN IF NOT EXISTS expected_delivery_date DATE;"))
             session.execute(text("ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS agent_note TEXT;"))
             session.execute(text("ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS stockout_date_estimate DATE;"))
             session.execute(text("ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS business_date DATE;"))
@@ -665,6 +666,49 @@ def create_purchase_request(
             "error": f"Sản phẩm {sku_code} tại kho {store_code} chưa được kiểm tra rủi ro tồn kho (risk_targets). Hãy gọi get_stock_risk trước."
         }
 
+    # Chặn lập trùng phiếu khi đã có phiếu hiện hành đang chờ phê duyệt (PENDING_APPROVAL) cho cùng (SKU, kho)
+    existing_draft_codes: List[str] = []
+    if not kwargs.get("allow_duplicate"):
+        active_prs = execute_sql(
+            """SELECT DISTINCT pr.id, pr.code, pr.status
+               FROM purchase_requests pr
+               JOIN purchase_request_lines prl ON prl.request_id = pr.id
+               WHERE prl.product_id = %(p)s
+                 AND prl.location_id = %(l)s
+                 AND pr.status IN ('DRAFT', 'PENDING_APPROVAL')
+                 AND EXISTS (
+                     SELECT 1 FROM purchase_request_options o WHERE o.purchase_request_id = pr.id
+                 )
+               ORDER BY pr.id DESC""",
+            {"p": p_id, "l": l_id},
+        )
+        pending_pr = next((r for r in active_prs if r.get("status") == "PENDING_APPROVAL"), None)
+        if pending_pr is not None:
+            skip_note = (
+                f"Đã có phiếu {pending_pr['code']} đang chờ phê duyệt cho {sku_code} tại {store_code}; "
+                "không lập phiếu trùng."
+            )
+            lims = ctx.setdefault("limitations_and_skipped_checks", {})
+            if isinstance(lims, dict):
+                lims["purchase_request_skipped"] = f"Không lập phiếu: {skip_note}"
+            return {
+                "error": "DUPLICATE_PENDING_PR",
+                "status_code": 409,
+                "existing_request_id": int(pending_pr["id"]),
+                "existing_request_code": str(pending_pr["code"]),
+                "message": skip_note,
+                "purchase_request_skipped_reason": skip_note,
+            }
+        existing_draft_codes = [str(r["code"]) for r in active_prs if r.get("status") == "DRAFT"]
+
+    alert_rows = execute_sql(
+        """SELECT id FROM stock_alerts
+           WHERE product_id = %(p)s AND location_id = %(l)s AND status IN ('OPEN', 'IN_REVIEW')
+           ORDER BY id DESC LIMIT 1""",
+        {"p": p_id, "l": l_id},
+    )
+    linked_alert_id = int(alert_rows[0]["id"]) if alert_rows else None
+
     biz_date = resolve_business_date(ctx)
     audit_today = dt.date.today()
 
@@ -965,12 +1009,14 @@ def create_purchase_request(
             "on_time_rate": on_time_rate,
             "score": score,
             "needed_by_date": expected_delivery,
+            "expected_delivery_date": expected_delivery,
+            "required_by_date": str(stockout_date_estimate) if stockout_date_estimate else expected_delivery,
             "is_recommended": is_rec,
             "is_selected": is_rec,
             "confidence": confidence,
             "reason": reason,
             "forecast_run_id": f_run_id,
-            "alert_id": None,
+            "alert_id": linked_alert_id,
             "currency": opt_data.get("currency") or eval_res.get("currency"),
         })
 
@@ -1074,6 +1120,13 @@ def create_purchase_request(
     pr_res["all_ranked_suppliers"] = resolved_opt.get("all_ranked_suppliers") or []
     pr_res["sku_code"] = sku_code
     pr_res["store_code"] = store_code
+    pr_res["linked_alert_id"] = linked_alert_id
+    if existing_draft_codes:
+        pr_res["existing_draft_codes"] = existing_draft_codes
+        pr_res["duplicate_draft_warning"] = (
+            f"Lưu ý: đang có {len(existing_draft_codes)} phiếu nháp chưa gửi duyệt cho {sku_code} tại {store_code} "
+            f"({', '.join(existing_draft_codes[:3])})."
+        )
     return pr_res
 
 
@@ -1094,14 +1147,6 @@ def _insert_pr_and_lines(
     snapshot_options: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     prefix = f"PR-{audit_today:%Y%m%d}-"
-    seq_rows = execute_sql(
-        """SELECT COALESCE(MAX(CAST(SUBSTRING(code FROM 13) AS INTEGER)), 0) AS max_seq
-           FROM purchase_requests
-           WHERE code LIKE %(prefix)s AND SUBSTRING(code FROM 13) ~ '^[0-9]+$'""",
-        {"prefix": f"{prefix}%"},
-    )
-    seq = (seq_rows[0]["max_seq"] if seq_rows else 0) + 1
-    code = f"{prefix}{seq:04d}"
 
     if not actor_id:
         user_rows = execute_sql("SELECT id FROM users ORDER BY id ASC LIMIT 1")
@@ -1110,6 +1155,21 @@ def _insert_pr_and_lines(
     pr_settings_version = get_current_settings_version()
 
     with get_db() as session:
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(%(lock_key)s))"),
+            {"lock_key": f"pr_code:{prefix}"},
+        )
+        seq_row = session.execute(
+            text(
+                """SELECT COALESCE(MAX(CAST(SUBSTRING(code FROM 13) AS INTEGER)), 0) AS max_seq
+                   FROM purchase_requests
+                   WHERE code LIKE %(prefix)s AND SUBSTRING(code FROM 13) ~ '^[0-9]+$'"""
+            ),
+            {"prefix": f"{prefix}%"},
+        ).cursor.fetchone()
+        seq = (int(seq_row["max_seq"]) if seq_row and seq_row.get("max_seq") is not None else 0) + 1
+        code = f"{prefix}{seq:04d}"
+
         ins_req_sql = """
             INSERT INTO purchase_requests (
                 code, status, total_value, currency, summary,
@@ -1143,7 +1203,22 @@ def _insert_pr_and_lines(
         )
         request_id = result.fetchone()[0]
 
-        ins_line_sql = """
+        ins_line_sql = (
+            """
+            INSERT INTO purchase_request_lines (
+                request_id, product_id, location_id, supplier_id, quote_id,
+                option_type, qty, unit_price, needed_by_date, expected_delivery_date,
+                is_recommended, is_selected, score, confidence, reason,
+                forecast_run_id, alert_id
+            ) VALUES (
+                %(request_id)s, %(product_id)s, %(location_id)s, %(supplier_id)s, %(quote_id)s,
+                %(option_type)s, %(qty)s, %(unit_price)s, %(needed_by_date)s, %(expected_delivery_date)s,
+                %(is_recommended)s, %(is_selected)s, %(score)s, %(confidence)s, %(reason)s,
+                %(forecast_run_id)s, %(alert_id)s
+            ) RETURNING id;
+            """
+            if _SCHEMA_CHECKED
+            else """
             INSERT INTO purchase_request_lines (
                 request_id, product_id, location_id, supplier_id, quote_id,
                 option_type, qty, unit_price, needed_by_date,
@@ -1155,7 +1230,8 @@ def _insert_pr_and_lines(
                 %(is_recommended)s, %(is_selected)s, %(score)s, %(confidence)s, %(reason)s,
                 %(forecast_run_id)s, %(alert_id)s
             ) RETURNING id;
-        """
+            """
+        )
 
         inserted_lines = []
         for line in built_lines:
@@ -1171,6 +1247,7 @@ def _insert_pr_and_lines(
                     "qty": line["qty"],
                     "unit_price": line["unit_price"],
                     "needed_by_date": line["needed_by_date"],
+                    "expected_delivery_date": line.get("expected_delivery_date") or line["needed_by_date"],
                     "is_recommended": line["is_recommended"],
                     "is_selected": line["is_selected"],
                     "score": line.get("score"),

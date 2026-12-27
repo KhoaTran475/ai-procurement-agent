@@ -364,6 +364,135 @@ export interface PurchaseRequest {
   settings_version?: number | null
   current_settings_version?: number | null
   min_reason_chars?: number | null
+  linked_pos?: LinkedPurchaseOrder[]
+}
+
+export interface LinkedPurchaseOrder {
+  id: number
+  po_number: string
+  supplier_id: number
+  supplier_code?: string | null
+  supplier_name?: string | null
+  status: string
+  total_value: number
+  currency: string
+  order_date?: string | null
+  expected_date?: string | null
+  received_date?: string | null
+}
+
+export interface PurchaseOrderLine {
+  id: number
+  po_id: number
+  request_id?: number | null
+  request_line_id?: number | null
+  product_id: number
+  sku_code: string
+  product_name?: string | null
+  unit?: string | null
+  location_id: number
+  store_code: string
+  store_name?: string | null
+  quote_id?: number | null
+  ordered_qty: number
+  received_good_qty: number
+  received_damaged_qty: number
+  remaining_qty: number
+  unit_price: number
+  line_total: number
+  expected_date?: string | null
+}
+
+export interface GoodsReceiptLine {
+  id: number
+  grn_id: number
+  po_line_id: number
+  product_id: number
+  sku_code: string
+  location_id: number
+  store_code: string
+  good_qty: number
+  damaged_qty: number
+  notes?: string | null
+}
+
+export interface GoodsReceipt {
+  id: number
+  grn_number: string
+  po_id: number
+  received_date: string
+  notes?: string | null
+  created_at: string
+  received_by_email?: string | null
+  received_by_name?: string | null
+  lines: GoodsReceiptLine[]
+}
+
+export interface PurchaseOrder {
+  id: number
+  po_number: string
+  request_id?: number | null
+  request_code?: string | null
+  supplier_id: number
+  supplier_code?: string | null
+  supplier_name?: string | null
+  payment_terms_days?: number | null
+  order_date: string
+  expected_date?: string | null
+  received_date?: string | null
+  total_value: number
+  currency: string
+  status: 'CREATED' | 'SENT' | 'PARTIAL' | 'RECEIVED' | 'CLOSED' | 'CANCELLED' | string
+  source?: string
+  notes?: string | null
+  sent_at?: string | null
+  closed_at?: string | null
+  created_at?: string | null
+  line_count?: number
+  total_ordered_qty?: number
+  total_received_good_qty?: number
+  total_received_damaged_qty?: number
+  is_overdue?: boolean
+  lines?: PurchaseOrderLine[]
+  receipts?: GoodsReceipt[]
+}
+
+export interface ConsolidationCandidateLine {
+  alert_id: number
+  product_id: number
+  sku_code: string
+  product_name: string
+  location_id: number
+  store_code: string
+  store_name: string
+  severity: string
+  qty: number
+  quote_id: number
+  base_unit_price: number
+  unit_price: number
+  line_total: number
+  discount_pct: number
+  discount_source: string
+}
+
+export interface ConsolidationCandidateGroup {
+  supplier_id: number
+  supplier_code: string
+  supplier_name: string
+  currency: string
+  lead_time_days: number
+  sku_count: number
+  contract_no?: string | null
+  order_moq: number
+  combined_qty: number
+  moq_met: boolean
+  moq_shortfall: number
+  unlocked_discount_pct: number
+  standalone_total: number
+  consolidated_total: number
+  savings_amount: number
+  savings_pct: number
+  lines: ConsolidationCandidateLine[]
 }
 
 export interface AgentToolCall {

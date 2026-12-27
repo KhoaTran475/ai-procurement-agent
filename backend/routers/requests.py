@@ -5,6 +5,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from backend.core.database import execute_sql, get_db, text
+from backend.core.p2p_schema import ensure_p2p_schema
+from backend.core.procure_to_pay import (
+    create_consolidated_multi_sku_pr,
+    create_pos_from_approved_pr_in_tx,
+    get_shortage_consolidation_candidates,
+)
 from backend.core.security import get_current_user, require_role
 from backend.core.settings import get_current_settings_version, get_setting, validate_reason_length
 
@@ -13,6 +19,31 @@ router = APIRouter(tags=["Purchase Requests"])
 
 class ApproveRequest(BaseModel):
     reason: Optional[str] = Field(None, description="Lý do phê duyệt")
+    allow_stale_quote: bool = Field(False, description="Cho phép phê duyệt ngoại lệ khi báo giá đã hết hạn")
+    override_reason: Optional[str] = Field(
+        None,
+        description="Lý do bắt buộc khi phê duyệt ngoại lệ (báo giá hết hạn hoặc dự báo không hợp lệ)",
+    )
+
+
+class EditLineRequest(BaseModel):
+    qty: Optional[float] = Field(None, gt=0, description="Số lượng đặt hàng mới (> 0)")
+    supplier_id: Optional[int] = Field(None, description="ID nhà cung cấp mới")
+    quote_id: Optional[int] = Field(None, description="ID báo giá mới")
+    reason: str = Field(..., min_length=1, description="Lý do chỉnh sửa dòng phiếu")
+
+
+class ConsolidateLineInput(BaseModel):
+    product_id: int
+    location_id: int
+    qty: int = Field(..., gt=0)
+    alert_id: Optional[int] = None
+
+
+class ConsolidatePRRequest(BaseModel):
+    supplier_id: int
+    items: List[ConsolidateLineInput]
+    summary: Optional[str] = None
 
 
 class ReasonRequiredRequest(BaseModel):
@@ -37,14 +68,28 @@ def _get_request_or_404(request_id: int) -> Dict[str, Any]:
     return rows[0]
 
 
-def _build_snapshot(req: Dict[str, Any]) -> str:
-    lines = execute_sql(
-        """SELECT prl.product_id, p.sku_code, prl.supplier_id, prl.qty, prl.unit_price, prl.option_type
-           FROM purchase_request_lines prl
-           JOIN products p ON prl.product_id = p.id
-           WHERE prl.request_id = %(req_id)s""",
-        {"req_id": req["id"]},
-    )
+def _lock_request_or_404(session: Any, request_id: int) -> Dict[str, Any]:
+    row = session.execute(
+        text("SELECT * FROM purchase_requests WHERE id = %(id)s FOR UPDATE"),
+        {"id": request_id},
+    ).cursor.fetchone()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Không tìm thấy phiếu đề xuất có id={request_id}",
+        )
+    return row
+
+
+def _build_snapshot(req: Dict[str, Any], session: Optional[Any] = None) -> str:
+    sql = """SELECT prl.product_id, p.sku_code, prl.supplier_id, prl.qty, prl.unit_price, prl.option_type
+             FROM purchase_request_lines prl
+             JOIN products p ON prl.product_id = p.id
+             WHERE prl.request_id = %(req_id)s"""
+    if session is not None:
+        lines = session.execute(text(sql), {"req_id": req["id"]}).cursor.fetchall()
+    else:
+        lines = execute_sql(sql, {"req_id": req["id"]})
     snap = {
         "request_id": req["id"],
         "code": req["code"],
@@ -256,6 +301,26 @@ def get_recommendation_acceptance_stats(
     }
 
 
+@router.get("/consolidation-candidates", summary="Gợi ý gom các SKU thiếu hàng cùng NCC để đạt MOQ & chiết khấu bậc số lượng")
+def list_consolidation_candidates(
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    return get_shortage_consolidation_candidates()
+
+
+@router.post("/consolidate", summary="Tạo phiếu đề xuất mua hàng gộp nhiều SKU (Multi-SKU PR)")
+def consolidate_purchase_request(
+    body: ConsolidatePRRequest,
+    current_user: Dict[str, Any] = Depends(require_role("PURCHASER", "MANAGER", "ADMIN")),
+):
+    return create_consolidated_multi_sku_pr(
+        supplier_id=body.supplier_id,
+        items=[it.model_dump() for it in body.items],
+        actor_id=int(current_user["id"]),
+        summary_note=body.summary,
+    )
+
+
 @router.get("/{id}", summary="Lấy chi tiết một phiếu đề xuất mua hàng")
 def get_request_detail(
     id: int,
@@ -268,7 +333,8 @@ def get_request_detail(
                   prl.supplier_id, s.code AS supplier_code, s.name AS supplier_name, prl.option_type,
                   prl.quote_id, sq.valid_from AS quote_valid_from, sq.valid_to AS quote_valid_to,
                   prl.qty, prl.unit_price, prl.line_value,
-                  prl.needed_by_date, prl.is_recommended, prl.is_selected,
+                  prl.needed_by_date, (to_jsonb(prl)->>'expected_delivery_date') AS _raw_expected_delivery_date,
+                  prl.alert_id, prl.is_recommended, prl.is_selected,
                   prl.score, prl.confidence, prl.reason, prl.forecast_run_id,
                   se.on_time_rate AS supplier_on_time_rate,
                   se.defect_rate AS supplier_defect_rate,
@@ -290,13 +356,19 @@ def get_request_detail(
            ORDER BY prl.id ASC""",
         {"req_id": id},
     )
-    req_biz_date = req.get("business_date")
-    if isinstance(req_biz_date, str):
-        req_biz_date = dt.date.fromisoformat(req_biz_date[:10])
+    req_biz_date = _parse_iso_date(req.get("business_date"))
+    req_stockout_d = _parse_iso_date(req.get("stockout_date_estimate"))
     for line in lines:
         line["score"] = float(line["score"]) if line.get("score") is not None else None
-        line["expected_delivery_date"] = str(line["needed_by_date"]) if line.get("needed_by_date") is not None else None
-        line["needed_by_date_basis"] = "LEAD_TIME"
+        raw_eta = line.pop("_raw_expected_delivery_date", None)
+        eta_str = str(raw_eta)[:10] if raw_eta else (str(line["needed_by_date"])[:10] if line.get("needed_by_date") is not None else None)
+        req_by_str = req_stockout_d.isoformat() if req_stockout_d is not None else eta_str
+        eta_d = _parse_iso_date(eta_str)
+        req_by_d = _parse_iso_date(req_by_str)
+        line["expected_delivery_date"] = eta_str
+        line["required_by_date"] = req_by_str
+        line["delivery_vs_required_days"] = (eta_d - req_by_d).days if (eta_d and req_by_d) else None
+        line["needed_by_date_basis"] = "STOCKOUT_ESTIMATE" if req_stockout_d is not None else "LEAD_TIME"
         if line.get("quote_id") is None:
             line["quote_id"] = None
             line["quote_valid_from"] = None
@@ -370,11 +442,28 @@ def get_request_detail(
     res["settings_version"] = int(req.get("settings_version") or 1)
     res["current_settings_version"] = get_current_settings_version()
     res["min_reason_chars"] = int(get_setting("approval.min_reason_chars"))
+    user_role = str(current_user.get("role") or "").upper()
+    purchaser_allowed_statuses = {"DRAFT", "REVISION_REQUESTED"}
     res["can_select_option"] = bool(
-        str(current_user.get("role") or "").upper() in ("ADMIN", "MANAGER")
-        and req["status"] in allowed_select_statuses
-        and len(opt_rows) > 0
+        len(opt_rows) > 0
+        and (
+            (user_role in ("ADMIN", "MANAGER") and req["status"] in set(allowed_select_statuses) | purchaser_allowed_statuses)
+            or (user_role == "PURCHASER" and req["status"] in purchaser_allowed_statuses)
+        )
     )
+    try:
+        linked_pos = execute_sql(
+            """SELECT po.id, po.po_number, po.supplier_id, s.code AS supplier_code, s.name AS supplier_name,
+                      po.status, po.total_value, po.currency, po.order_date, po.expected_date, po.received_date
+               FROM purchase_orders po
+               JOIN suppliers s ON s.id = po.supplier_id
+               WHERE po.request_id = %(rid)s
+               ORDER BY po.id DESC""",
+            {"rid": id},
+        )
+    except Exception:
+        linked_pos = []
+    res["linked_pos"] = linked_pos
     serialized_options = [_serialize_pr_option(o) for o in opt_rows]
     serialized_changes = [
         {
@@ -491,92 +580,104 @@ def get_request_detail(
     return res
 
 
-@router.post("/{id}/select-option", summary="Đổi phương án được chọn trên phiếu DRAFT/PENDING_APPROVAL theo ảnh chụp (ADMIN/MANAGER)")
+@router.post("/{id}/select-option", summary="Đổi phương án được chọn trên phiếu theo ảnh chụp (PURCHASER/MANAGER/ADMIN)")
 def select_request_option(
     id: int,
     body: SelectOptionRequest,
-    current_user: Dict[str, Any] = Depends(require_role("ADMIN", "MANAGER")),
+    current_user: Dict[str, Any] = Depends(require_role("PURCHASER", "MANAGER", "ADMIN")),
 ):
-    req = _get_request_or_404(id)
+    from backend.agent.tools.purchase_request import _ensure_schema_migrations
 
-    all_opts = execute_sql(
-        """SELECT o.*, s.code AS supplier_code, s.name AS supplier_name
-           FROM purchase_request_options o
-           JOIN suppliers s ON s.id = o.supplier_id
-           WHERE o.purchase_request_id = %(req_id)s
-           ORDER BY o.id ASC""",
-        {"req_id": id},
-    )
-    if not all_opts:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="phiếu lập trước khi có ảnh chụp phương án",
-        )
-
-    allowed_select_statuses = list(get_setting("approval.select_option_statuses") or ["DRAFT", "PENDING_APPROVAL"])
-    if req["status"] not in allowed_select_statuses:
-        allowed_txt = " hoặc ".join(allowed_select_statuses)
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Chỉ phiếu ở trạng thái {allowed_txt} mới có thể đổi phương án (trạng thái hiện tại: {req['status']})",
-        )
-
-    to_opt = next((o for o in all_opts if int(o["id"]) == int(body.option_id)), None)
-    if to_opt is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Không tìm thấy phương án id={body.option_id} thuộc phiếu id={id}",
-        )
-
-    if to_opt["compliance_status"] == "BLOCKED":
-        checks = to_opt.get("compliance_checks")
-        if isinstance(checks, str):
-            try:
-                checks = json.loads(checks)
-            except Exception:
-                checks = []
-        hard_msgs = [
-            c.get("message_vi")
-            for c in (checks or [])
-            if isinstance(c, dict) and c.get("severity") == "HARD" and c.get("message_vi")
-        ]
-        detail_msg = (
-            f"Không thể chọn phương án bị chặn ({to_opt['supplier_name']}): "
-            + ("; ".join(hard_msgs) if hard_msgs else "vi phạm điều khoản hợp đồng")
-        )
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=detail_msg,
-        )
-
-    clean_reason, reason_err = validate_reason_length(body.reason)
-    if reason_err:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=reason_err,
-        )
-
-    if bool(to_opt["is_selected"]):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Phương án này đang được chọn.",
-        )
-
-    from_opt = next((o for o in all_opts if bool(o["is_selected"])), None)
-    if from_opt is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Phiếu chưa có phương án đang chọn hợp lệ trong ảnh chụp.",
-        )
-
-    to_total = round(float(to_opt["total_after_discount"]), 2)
-    to_unit_price = round(float(to_opt["unit_price"]), 2)
-    to_qty = int(to_opt["qty"])
-    to_eta = to_opt["eta_date"]
-    to_score = float(to_opt["score"]) if to_opt.get("score") is not None else None
-    to_sup_id = int(to_opt["supplier_id"])
+    _ensure_schema_migrations()
+    user_role = str(current_user.get("role") or "").upper()
+    if user_role == "PURCHASER":
+        allowed_select_statuses = ["DRAFT", "REVISION_REQUESTED"]
+    else:
+        base_allowed = list(get_setting("approval.select_option_statuses") or ["DRAFT", "PENDING_APPROVAL"])
+        allowed_select_statuses = list(dict.fromkeys(base_allowed + ["REVISION_REQUESTED"]))
 
     with get_db() as session:
+        req = _lock_request_or_404(session, id)
+
+        all_opts = session.execute(
+            text(
+                """SELECT o.*, s.code AS supplier_code, s.name AS supplier_name
+                   FROM purchase_request_options o
+                   JOIN suppliers s ON s.id = o.supplier_id
+                   WHERE o.purchase_request_id = %(req_id)s
+                   ORDER BY o.id ASC
+                   FOR UPDATE OF o"""
+            ),
+            {"req_id": id},
+        ).cursor.fetchall()
+        if not all_opts:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="phiếu lập trước khi có ảnh chụp phương án",
+            )
+
+        if req["status"] not in allowed_select_statuses:
+            allowed_txt = " hoặc ".join(allowed_select_statuses)
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Chỉ phiếu ở trạng thái {allowed_txt} mới có thể đổi phương án (trạng thái hiện tại: {req['status']})",
+            )
+
+        to_opt = next((o for o in all_opts if int(o["id"]) == int(body.option_id)), None)
+        if to_opt is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Không tìm thấy phương án id={body.option_id} thuộc phiếu id={id}",
+            )
+
+        if to_opt["compliance_status"] == "BLOCKED":
+            checks = to_opt.get("compliance_checks")
+            if isinstance(checks, str):
+                try:
+                    checks = json.loads(checks)
+                except Exception:
+                    checks = []
+            hard_msgs = [
+                c.get("message_vi")
+                for c in (checks or [])
+                if isinstance(c, dict) and c.get("severity") == "HARD" and c.get("message_vi")
+            ]
+            detail_msg = (
+                f"Không thể chọn phương án bị chặn ({to_opt['supplier_name']}): "
+                + ("; ".join(hard_msgs) if hard_msgs else "vi phạm điều khoản hợp đồng")
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=detail_msg,
+            )
+
+        clean_reason, reason_err = validate_reason_length(body.reason)
+        if reason_err:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=reason_err,
+            )
+
+        if bool(to_opt["is_selected"]):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Phương án này đang được chọn.",
+            )
+
+        from_opt = next((o for o in all_opts if bool(o["is_selected"])), None)
+        if from_opt is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Phiếu chưa có phương án đang chọn hợp lệ trong ảnh chụp.",
+            )
+
+        to_total = round(float(to_opt["total_after_discount"]), 2)
+        to_unit_price = round(float(to_opt["unit_price"]), 2)
+        to_qty = int(to_opt["qty"])
+        to_eta = to_opt["eta_date"]
+        to_score = float(to_opt["score"]) if to_opt.get("score") is not None else None
+        to_sup_id = int(to_opt["supplier_id"])
+
         # Đổi cờ is_selected (tắt cũ trước vì có unique partial index)
         session.execute(
             text("UPDATE purchase_request_options SET is_selected = FALSE WHERE id = %(fid)s"),
@@ -616,6 +717,7 @@ def select_request_option(
                        SET qty = %(qty)s,
                            unit_price = %(up)s,
                            needed_by_date = %(eta)s,
+                           expected_delivery_date = %(eta)s,
                            score = %(score)s,
                            is_selected = TRUE
                        WHERE id = %(lid)s"""
@@ -634,11 +736,11 @@ def select_request_option(
                 text(
                     """INSERT INTO purchase_request_lines (
                            request_id, product_id, location_id, supplier_id,
-                           option_type, qty, unit_price, needed_by_date,
+                           option_type, qty, unit_price, needed_by_date, expected_delivery_date,
                            is_recommended, is_selected, score, reason, forecast_run_id
                        ) VALUES (
                            %(rid)s, %(pid)s, %(lid)s, %(sid)s,
-                           'MANUAL', %(qty)s, %(up)s, %(eta)s,
+                           'MANUAL', %(qty)s, %(up)s, %(eta)s, %(eta)s,
                            FALSE, TRUE, %(score)s, %(reason)s, %(frid)s
                        )"""
                 ),
@@ -691,38 +793,128 @@ def select_request_option(
     }
 
 
+def _sync_linked_alerts_in_tx(session: Any, request_id: int, target_status: str) -> None:
+    """Đồng bộ trạng thái stock_alerts liên kết với các dòng của phiếu trong cùng transaction."""
+    if target_status == "IN_REVIEW":
+        session.execute(
+            text(
+                """UPDATE stock_alerts sa
+                   SET status = 'IN_REVIEW'
+                   WHERE sa.status = 'OPEN'
+                     AND (
+                         sa.id IN (SELECT alert_id FROM purchase_request_lines WHERE request_id = %(rid)s AND alert_id IS NOT NULL)
+                         OR (sa.product_id, sa.location_id) IN (
+                             SELECT product_id, location_id FROM purchase_request_lines WHERE request_id = %(rid)s
+                         )
+                     )"""
+            ),
+            {"rid": request_id},
+        )
+    elif target_status == "RESOLVED":
+        session.execute(
+            text(
+                """UPDATE stock_alerts sa
+                   SET status = 'RESOLVED'
+                   WHERE sa.status IN ('OPEN', 'IN_REVIEW')
+                     AND (
+                         sa.id IN (SELECT alert_id FROM purchase_request_lines WHERE request_id = %(rid)s AND alert_id IS NOT NULL)
+                         OR (sa.product_id, sa.location_id) IN (
+                             SELECT product_id, location_id FROM purchase_request_lines WHERE request_id = %(rid)s
+                         )
+                     )"""
+            ),
+            {"rid": request_id},
+        )
+    elif target_status == "OPEN":
+        session.execute(
+            text(
+                """UPDATE stock_alerts sa
+                   SET status = 'OPEN'
+                   WHERE sa.status = 'IN_REVIEW'
+                     AND (
+                         sa.id IN (SELECT alert_id FROM purchase_request_lines WHERE request_id = %(rid)s AND alert_id IS NOT NULL)
+                         OR (sa.product_id, sa.location_id) IN (
+                             SELECT product_id, location_id FROM purchase_request_lines WHERE request_id = %(rid)s
+                         )
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM purchase_requests pr2
+                         JOIN purchase_request_lines prl2 ON prl2.request_id = pr2.id
+                         WHERE pr2.id <> %(rid)s
+                           AND pr2.status = 'PENDING_APPROVAL'
+                           AND EXISTS (SELECT 1 FROM purchase_request_options o2 WHERE o2.purchase_request_id = pr2.id)
+                           AND prl2.product_id = sa.product_id
+                           AND prl2.location_id = sa.location_id
+                     )"""
+            ),
+            {"rid": request_id},
+        )
+
+
 @router.post("/{id}/submit", summary="Gửi duyệt phiếu đề xuất (DRAFT -> PENDING_APPROVAL)")
 def submit_request(
     id: int,
     current_user: Dict[str, Any] = Depends(require_role("PURCHASER", "MANAGER", "ADMIN")),
 ):
-    req = _get_request_or_404(id)
-    if req["status"] != "DRAFT":
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Chỉ phiếu ở trạng thái DRAFT mới có thể gửi duyệt (trạng thái hiện tại: {req['status']})",
-        )
-
-    snap_json = _build_snapshot(req)
     now = dt.datetime.now(dt.timezone.utc)
+    with get_db() as session:
+        req = _lock_request_or_404(session, id)
+        if req["status"] not in ("DRAFT", "REVISION_REQUESTED"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Chỉ phiếu ở trạng thái DRAFT hoặc REVISION_REQUESTED mới có thể gửi duyệt (trạng thái hiện tại: {req['status']})",
+            )
 
-    execute_sql(
-        """UPDATE purchase_requests
-           SET status = 'PENDING_APPROVAL', submitted_at = %(now)s
-           WHERE id = %(id)s""",
-        {"now": now, "id": id},
-    )
+        dup_pending = session.execute(
+            text(
+                """SELECT pr.code, p.sku_code, l.code AS store_code
+                   FROM purchase_requests pr
+                   JOIN purchase_request_lines prl ON prl.request_id = pr.id
+                   JOIN products p ON p.id = prl.product_id
+                   JOIN locations l ON l.id = prl.location_id
+                   WHERE pr.id <> %(rid)s
+                     AND pr.status = 'PENDING_APPROVAL'
+                     AND EXISTS (SELECT 1 FROM purchase_request_options o WHERE o.purchase_request_id = pr.id)
+                     AND (prl.product_id, prl.location_id) IN (
+                         SELECT product_id, location_id FROM purchase_request_lines WHERE request_id = %(rid)s
+                     )
+                   ORDER BY pr.id DESC
+                   LIMIT 1"""
+            ),
+            {"rid": id},
+        ).cursor.fetchone()
+        if dup_pending:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Đã có phiếu {dup_pending['code']} đang chờ phê duyệt cho "
+                    f"{dup_pending['sku_code']} tại {dup_pending['store_code']}."
+                ),
+            )
 
-    execute_sql(
-        """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
-           VALUES (%(req_id)s, %(actor_id)s, 'SUBMIT', NULL, %(snap)s::jsonb, %(now)s)""",
-        {
-            "req_id": id,
-            "actor_id": current_user["id"],
-            "snap": snap_json,
-            "now": now,
-        },
-    )
+        snap_json = _build_snapshot(req, session=session)
+        session.execute(
+            text(
+                """UPDATE purchase_requests
+                   SET status = 'PENDING_APPROVAL', submitted_at = %(now)s
+                   WHERE id = %(id)s"""
+            ),
+            {"now": now, "id": id},
+        )
+        session.execute(
+            text(
+                """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
+                   VALUES (%(req_id)s, %(actor_id)s, 'SUBMIT', NULL, %(snap)s::jsonb, %(now)s)"""
+            ),
+            {
+                "req_id": id,
+                "actor_id": current_user["id"],
+                "snap": snap_json,
+                "now": now,
+            },
+        )
+        _sync_linked_alerts_in_tx(session, id, "IN_REVIEW")
 
     return {
         "id": req["id"],
@@ -738,40 +930,144 @@ def approve_request(
     body: ApproveRequest = ApproveRequest(),
     current_user: Dict[str, Any] = Depends(require_role("MANAGER", "ADMIN")),
 ):
-    req = _get_request_or_404(id)
-    if req["status"] != "PENDING_APPROVAL":
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Chỉ phiếu ở trạng thái PENDING_APPROVAL mới có thể phê duyệt (trạng thái hiện tại: {req['status']})",
-        )
-
-    snap_json = _build_snapshot(req)
     now = dt.datetime.now(dt.timezone.utc)
+    with get_db() as session:
+        req = _lock_request_or_404(session, id)
+        if req["status"] != "PENDING_APPROVAL":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Chỉ phiếu ở trạng thái PENDING_APPROVAL mới có thể phê duyệt (trạng thái hiện tại: {req['status']})",
+            )
 
-    execute_sql(
-        """UPDATE purchase_requests
-           SET status = 'APPROVED', decided_at = %(now)s, decided_by = %(actor_id)s
-           WHERE id = %(id)s""",
-        {"now": now, "actor_id": current_user["id"], "id": id},
-    )
+        actor_id = current_user["id"]
+        submit_decision = session.execute(
+            text(
+                """SELECT actor_id
+                   FROM request_decisions
+                   WHERE request_id = %(rid)s AND action = 'SUBMIT'
+                   ORDER BY created_at DESC, id DESC
+                   LIMIT 1"""
+            ),
+            {"rid": id},
+        ).cursor.fetchone()
+        last_submitter_id = submit_decision.get("actor_id") if isinstance(submit_decision, dict) else None
 
-    execute_sql(
-        """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
-           VALUES (%(req_id)s, %(actor_id)s, 'APPROVE', %(reason)s, %(snap)s::jsonb, %(now)s)""",
-        {
-            "req_id": id,
-            "actor_id": current_user["id"],
-            "reason": body.reason,
-            "snap": snap_json,
-            "now": now,
-        },
-    )
+        if (
+            req.get("created_by") == actor_id
+            or req.get("created_by_user") == actor_id
+            or req.get("submitted_by") == actor_id
+            or (last_submitter_id is not None and int(last_submitter_id) == int(actor_id))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Kiểm soát nội bộ: Người lập hoặc người gửi duyệt không được tự phê duyệt phiếu của chính mình.",
+            )
+
+        blocked_opt = session.execute(
+            text(
+                """SELECT o.id, s.name AS supplier_name
+                   FROM purchase_request_options o
+                   JOIN suppliers s ON s.id = o.supplier_id
+                   WHERE o.purchase_request_id = %(rid)s
+                     AND o.is_selected = TRUE
+                     AND o.compliance_status = 'BLOCKED'
+                   LIMIT 1"""
+            ),
+            {"rid": id},
+        ).cursor.fetchone()
+        if blocked_opt:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Không thể phê duyệt phiếu có phương án đang chọn bị chặn theo hợp đồng ({blocked_opt['supplier_name']}).",
+            )
+
+        override_text = (body.override_reason or "").strip()
+        has_invalid_forecast = req.get("forecast_valid") is False
+        if not has_invalid_forecast:
+            inv_fc = session.execute(
+                text(
+                    """SELECT fr.id, fr.is_valid
+                       FROM forecast_runs fr
+                       WHERE fr.is_valid = FALSE
+                         AND EXISTS (
+                             SELECT 1 FROM purchase_request_lines l_fc
+                             WHERE l_fc.request_id = %(rid)s AND l_fc.forecast_run_id = fr.id
+                         )
+                       LIMIT 1"""
+                ),
+                {"rid": id},
+            ).cursor.fetchone()
+            has_invalid_forecast = isinstance(inv_fc, dict) and inv_fc.get("is_valid") is False
+
+        if has_invalid_forecast and not override_text:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Phiếu dựa trên dự báo không hợp lệ; vui lòng cung cấp override_reason để phê duyệt ngoại lệ.",
+            )
+
+        req_biz_date = _parse_iso_date(req.get("business_date"))
+        if req_biz_date is not None and not (body.allow_stale_quote or override_text):
+            stale_line = session.execute(
+                text(
+                    """SELECT sq.id AS quote_id, sq.valid_to
+                       FROM purchase_request_lines prl
+                       JOIN supplier_quotes sq ON sq.id = prl.quote_id
+                       WHERE prl.request_id = %(rid)s
+                         AND (prl.is_selected = TRUE OR prl.is_recommended = TRUE)
+                         AND sq.valid_to IS NOT NULL
+                         AND sq.valid_to < %(biz)s::date
+                       ORDER BY prl.is_selected DESC, prl.id ASC
+                       LIMIT 1"""
+                ),
+                {"rid": id, "biz": req_biz_date},
+            ).cursor.fetchone()
+            if stale_line:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"Báo giá #{stale_line['quote_id']} của phương án đang chọn đã hết hạn ({stale_line['valid_to']}); "
+                        "vui lòng cập nhật báo giá mới hoặc nhập override_reason để phê duyệt ngoại lệ."
+                    ),
+                )
+
+        effective_reason = override_text if override_text else body.reason
+        snap_json = _build_snapshot(req, session=session)
+        session.execute(
+            text(
+                """UPDATE purchase_requests
+                   SET status = 'APPROVED', decided_at = %(now)s, decided_by = %(actor_id)s
+                   WHERE id = %(id)s"""
+            ),
+            {"now": now, "actor_id": current_user["id"], "id": id},
+        )
+        session.execute(
+            text(
+                """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
+                   VALUES (%(req_id)s, %(actor_id)s, 'APPROVE', %(reason)s, %(snap)s::jsonb, %(now)s)"""
+            ),
+            {
+                "req_id": id,
+                "actor_id": current_user["id"],
+                "reason": effective_reason,
+                "snap": snap_json,
+                "now": now,
+            },
+        )
+        _sync_linked_alerts_in_tx(session, id, "RESOLVED")
+        created_pos = create_pos_from_approved_pr_in_tx(
+            session=session,
+            req=req,
+            actor_id=int(current_user["id"]),
+            now=now,
+        )
 
     return {
         "id": req["id"],
         "code": req["code"],
         "status": "APPROVED",
         "decided_at": now,
+        "purchase_orders": created_pos,
+        "po_number": created_pos[0]["po_number"] if created_pos else None,
     }
 
 
@@ -788,34 +1084,38 @@ def reject_request(
             detail=reason_err,
         )
 
-    req = _get_request_or_404(id)
-    if req["status"] != "PENDING_APPROVAL":
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Chỉ phiếu ở trạng thái PENDING_APPROVAL mới có thể từ chối (trạng thái hiện tại: {req['status']})",
-        )
-
-    snap_json = _build_snapshot(req)
     now = dt.datetime.now(dt.timezone.utc)
+    with get_db() as session:
+        req = _lock_request_or_404(session, id)
+        if req["status"] != "PENDING_APPROVAL":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Chỉ phiếu ở trạng thái PENDING_APPROVAL mới có thể từ chối (trạng thái hiện tại: {req['status']})",
+            )
 
-    execute_sql(
-        """UPDATE purchase_requests
-           SET status = 'REJECTED', decided_at = %(now)s, decided_by = %(actor_id)s
-           WHERE id = %(id)s""",
-        {"now": now, "actor_id": current_user["id"], "id": id},
-    )
-
-    execute_sql(
-        """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
-           VALUES (%(req_id)s, %(actor_id)s, 'REJECT', %(reason)s, %(snap)s::jsonb, %(now)s)""",
-        {
-            "req_id": id,
-            "actor_id": current_user["id"],
-            "reason": body.reason.strip(),
-            "snap": snap_json,
-            "now": now,
-        },
-    )
+        snap_json = _build_snapshot(req, session=session)
+        session.execute(
+            text(
+                """UPDATE purchase_requests
+                   SET status = 'REJECTED', decided_at = %(now)s, decided_by = %(actor_id)s
+                   WHERE id = %(id)s"""
+            ),
+            {"now": now, "actor_id": current_user["id"], "id": id},
+        )
+        session.execute(
+            text(
+                """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
+                   VALUES (%(req_id)s, %(actor_id)s, 'REJECT', %(reason)s, %(snap)s::jsonb, %(now)s)"""
+            ),
+            {
+                "req_id": id,
+                "actor_id": current_user["id"],
+                "reason": clean_reason,
+                "snap": snap_json,
+                "now": now,
+            },
+        )
+        _sync_linked_alerts_in_tx(session, id, "OPEN")
 
     return {
         "id": req["id"],
@@ -838,37 +1138,194 @@ def revise_request(
             detail=reason_err,
         )
 
-    req = _get_request_or_404(id)
-    if req["status"] != "PENDING_APPROVAL":
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Chỉ phiếu ở trạng thái PENDING_APPROVAL mới có thể yêu cầu sửa đổi (trạng thái hiện tại: {req['status']})",
-        )
-
-    snap_json = _build_snapshot(req)
     now = dt.datetime.now(dt.timezone.utc)
+    with get_db() as session:
+        req = _lock_request_or_404(session, id)
+        if req["status"] != "PENDING_APPROVAL":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Chỉ phiếu ở trạng thái PENDING_APPROVAL mới có thể yêu cầu sửa đổi (trạng thái hiện tại: {req['status']})",
+            )
 
-    execute_sql(
-        "UPDATE purchase_requests SET status = 'DRAFT' WHERE id = %(id)s",
-        {"id": id},
-    )
-
-    execute_sql(
-        """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
-           VALUES (%(req_id)s, %(actor_id)s, 'REQUEST_CHANGES', %(reason)s, %(snap)s::jsonb, %(now)s)""",
-        {
-            "req_id": id,
-            "actor_id": current_user["id"],
-            "reason": body.reason.strip(),
-            "snap": snap_json,
-            "now": now,
-        },
-    )
+        snap_json = _build_snapshot(req, session=session)
+        session.execute(
+            text("UPDATE purchase_requests SET status = 'DRAFT' WHERE id = %(id)s"),
+            {"id": id},
+        )
+        session.execute(
+            text(
+                """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
+                   VALUES (%(req_id)s, %(actor_id)s, 'REQUEST_CHANGES', %(reason)s, %(snap)s::jsonb, %(now)s)"""
+            ),
+            {
+                "req_id": id,
+                "actor_id": current_user["id"],
+                "reason": clean_reason,
+                "snap": snap_json,
+                "now": now,
+            },
+        )
+        _sync_linked_alerts_in_tx(session, id, "OPEN")
 
     return {
         "id": req["id"],
         "code": req["code"],
         "status": "DRAFT",
+    }
+
+
+@router.patch("/{id}/lines/{line_id}", summary="Chỉnh sửa dòng phiếu (DRAFT / REVISION_REQUESTED)")
+def edit_request_line(
+    id: int,
+    line_id: int,
+    body: EditLineRequest,
+    current_user: Dict[str, Any] = Depends(require_role("PURCHASER", "ADMIN")),
+):
+    clean_reason = body.reason.strip()
+    if not clean_reason:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Lý do chỉnh sửa dòng phiếu không được để trống.",
+        )
+    if body.qty is None and body.supplier_id is None and body.quote_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Cần cung cấp ít nhất một trường cần sửa (qty, supplier_id hoặc quote_id).",
+        )
+
+    now = dt.datetime.now(dt.timezone.utc)
+    with get_db() as session:
+        req = _lock_request_or_404(session, id)
+        if req["status"] not in ("DRAFT", "REVISION_REQUESTED"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Chỉ được sửa dòng phiếu khi ở trạng thái DRAFT hoặc REVISION_REQUESTED (hiện tại: {req['status']})",
+            )
+
+        line = session.execute(
+            text("SELECT * FROM purchase_request_lines WHERE id = %(lid)s AND request_id = %(rid)s"),
+            {"lid": line_id, "rid": id},
+        ).cursor.fetchone()
+        if not line:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Không tìm thấy dòng phiếu #{line_id}")
+
+        new_qty = int(round(float(body.qty))) if body.qty is not None else int(round(float(line.get("qty") or 1)))
+        new_supplier_id = body.supplier_id if body.supplier_id is not None else line.get("supplier_id")
+        new_quote_id = body.quote_id if body.quote_id is not None else line.get("quote_id")
+        unit_price = float(line.get("unit_price") or 0)
+        new_line_total = round(new_qty * unit_price, 4)
+
+        session.execute(
+            text(
+                """UPDATE purchase_request_lines
+                   SET qty = %(qty)s,
+                       supplier_id = %(sid)s,
+                       quote_id = %(qid)s
+                   WHERE id = %(lid)s"""
+            ),
+            {
+                "qty": new_qty,
+                "sid": new_supplier_id,
+                "qid": new_quote_id,
+                "lid": line_id,
+            },
+        )
+        session.execute(
+            text(
+                """UPDATE purchase_requests
+                   SET total_value = COALESCE((
+                       SELECT SUM(qty * unit_price)
+                       FROM purchase_request_lines
+                       WHERE request_id = %(rid)s
+                         AND (
+                             is_selected = TRUE
+                             OR (
+                                 NOT EXISTS (SELECT 1 FROM purchase_request_lines l2 WHERE l2.request_id = %(rid)s AND l2.is_selected = TRUE)
+                                 AND is_recommended = TRUE
+                             )
+                         )
+                   ), %(fallback_tot)s)
+                   WHERE id = %(rid)s"""
+            ),
+            {"rid": id, "fallback_tot": round(new_line_total, 2)},
+        )
+        snap_json = _build_snapshot(req, session=session)
+        session.execute(
+            text(
+                """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
+                   VALUES (%(req_id)s, %(actor_id)s, 'EDIT_LINE', %(reason)s, %(snap)s::jsonb, %(now)s)"""
+            ),
+            {
+                "req_id": id,
+                "actor_id": current_user["id"],
+                "reason": clean_reason,
+                "snap": snap_json,
+                "now": now,
+            },
+        )
+
+    return {
+        "id": req["id"],
+        "line_id": line_id,
+        "qty": new_qty,
+        "supplier_id": new_supplier_id,
+        "quote_id": new_quote_id,
+        "line_total": new_line_total,
+        "status": req["status"],
+    }
+
+
+@router.post("/{id}/cancel", summary="Hủy phiếu đề xuất (DRAFT / REVISION_REQUESTED / PENDING_APPROVAL -> CANCELLED)")
+def cancel_request(
+    id: int,
+    body: ReasonRequiredRequest,
+    current_user: Dict[str, Any] = Depends(require_role("PURCHASER", "ADMIN")),
+):
+    clean_reason = body.reason.strip()
+    if not clean_reason:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Lý do hủy phiếu không được để trống.",
+        )
+
+    now = dt.datetime.now(dt.timezone.utc)
+    with get_db() as session:
+        req = _lock_request_or_404(session, id)
+        if req["status"] not in ("DRAFT", "REVISION_REQUESTED", "PENDING_APPROVAL"):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Không thể hủy phiếu ở trạng thái {req['status']}",
+            )
+
+        snap_json = _build_snapshot(req, session=session)
+        session.execute(
+            text(
+                """UPDATE purchase_requests
+                   SET status = 'CANCELLED', decided_at = %(now)s, decided_by = %(actor_id)s
+                   WHERE id = %(id)s"""
+            ),
+            {"now": now, "actor_id": current_user["id"], "id": id},
+        )
+        session.execute(
+            text(
+                """INSERT INTO request_decisions (request_id, actor_id, action, reason, snapshot, created_at)
+                   VALUES (%(req_id)s, %(actor_id)s, 'CANCEL', %(reason)s, %(snap)s::jsonb, %(now)s)"""
+            ),
+            {
+                "req_id": id,
+                "actor_id": current_user["id"],
+                "reason": clean_reason,
+                "snap": snap_json,
+                "now": now,
+            },
+        )
+        _sync_linked_alerts_in_tx(session, id, "OPEN")
+
+    return {
+        "id": req["id"],
+        "code": req["code"],
+        "status": "CANCELLED",
+        "decided_at": now,
     }
 
 

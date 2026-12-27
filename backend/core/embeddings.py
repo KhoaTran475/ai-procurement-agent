@@ -55,7 +55,11 @@ def embed_texts(
         try:
             resp = client.post(
                 url,
-                json={"model": config.EMBED_MODEL, "input": batch},
+                json={
+                    "model": config.EMBED_MODEL,
+                    "input": batch,
+                    "keep_alive": config.EMBED_KEEP_ALIVE,
+                },
                 timeout=timeout,
             )
             resp.raise_for_status()

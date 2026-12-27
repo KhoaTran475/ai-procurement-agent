@@ -25,24 +25,31 @@ def score_supplier_quotes(
     w_lead = weights.get("lead_time", 0.3)
     w_rel = weights.get("reliability", 0.3)
 
-    prices = [q["applicable_unit_price"] for q in quotes]
-    leads = [q["lead_time_days"] for q in quotes]
-    min_p, max_p = min(prices), max(prices)
+    prices = [float(q["applicable_unit_price"]) for q in quotes]
+    leads = [float(q["lead_time_days"]) for q in quotes]
+    min_p = min(prices)
     min_l, max_l = min(leads), max(leads)
 
     scored_quotes = []
     for q in quotes:
-        norm_p = (q["applicable_unit_price"] - min_p) / (max_p - min_p) if max_p > min_p else 0.0
-        norm_l = (q["lead_time_days"] - min_l) / (max_l - min_l) if max_l > min_l else 0.0
-        on_time = q["on_time_rate"]
+        price = float(q["applicable_unit_price"])
+        price_score = (min_p / price) if (price > 0 and min_p > 0) else 1.0
+        norm_l = (float(q["lead_time_days"]) - min_l) / (max_l - min_l) if max_l > min_l else 0.0
+        on_time = max(0.0, min(1.0, float(q.get("on_time_rate", 0.85))))
+        defect_rate = max(0.0, min(1.0, float(q.get("defect_rate", 0.0))))
+        reliability = on_time * (1.0 - defect_rate)
 
         composite_score = (
-            w_price * (1.0 - norm_p) +
+            w_price * price_score +
             w_lead * (1.0 - norm_l) +
-            w_rel * on_time
+            w_rel * reliability
         ) * 100.0
 
         item = dict(q)
+        quote_curr = str(q.get("currency") or "USD").strip().upper()
+        contract_curr = str(q.get("contract_currency") or "").strip().upper()
+        if contract_curr and quote_curr != contract_curr:
+            item["currency_mismatch"] = True
         item["composite_score"] = round(composite_score, 2)
         if biz_date is not None:
             item["expected_delivery_date"] = str(biz_date + dt.timedelta(days=int(q["lead_time_days"])))

@@ -127,3 +127,36 @@ def execute_sql(sql: Union[str, TextClause], params: Optional[Dict[str, Any]] = 
             if cur.description:
                 return cur.fetchall()
             return []
+
+
+def get_agent_database_url() -> str:
+    """Lấy chuỗi kết nối riêng cho role agent_svc (fallback về DATABASE_URL nếu chưa cấu hình)."""
+    return os.getenv("AGENT_DATABASE_URL", "").strip() or config.get_database_url()
+
+
+@contextmanager
+def get_agent_db():
+    """Context manager kết nối DB bằng role agent_svc để áp dụng guardrail tầng DB."""
+    dsn = _clean_dsn(get_agent_database_url())
+    conn = psycopg.connect(dsn, row_factory=dict_row)
+    session = DatabaseSession(conn)
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def execute_agent_sql(sql: Union[str, TextClause], params: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """Thực thi truy vấn SQL bằng role agent_svc."""
+    query, p = _format_sql_and_params(sql, params)
+    dsn = _clean_dsn(get_agent_database_url())
+    with psycopg.connect(dsn, row_factory=dict_row) as conn:
+        with conn.cursor() as cur:
+            cur.execute(query, p)
+            if cur.description:
+                return cur.fetchall()
+            return []

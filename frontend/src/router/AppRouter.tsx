@@ -5,10 +5,12 @@ import { useAuthStore } from '../store/authStore'
 import { getMe } from '../api/auth'
 import Sidebar from '../components/Sidebar'
 import Login from '../pages/Login'
-import Register from '../pages/Register'
 import Dashboard from '../pages/Dashboard'
+import Inventory from '../pages/Inventory'
 import Requests from '../pages/Requests'
 import RequestDetail from '../pages/RequestDetail'
+import PurchaseOrders from '../pages/PurchaseOrders'
+import PurchaseOrderDetail from '../pages/PurchaseOrderDetail'
 import AgentChat from '../pages/AgentChat'
 import AdminUsers from '../pages/AdminUsers'
 import ImportData from '../pages/ImportData'
@@ -97,12 +99,14 @@ export const AppRouter: React.FC = () => {
   return (
     <Routes>
       <Route path="/login" element={<Login />} />
-      <Route path="/register" element={<Register />} />
       <Route path="/" element={<PrivateRoute />}>
         <Route index element={<Navigate to="/dashboard" replace />} />
         <Route path="dashboard" element={<Dashboard />} />
+        <Route path="inventory" element={<Inventory />} />
         <Route path="requests" element={<Requests />} />
         <Route path="requests/:id" element={<RequestDetail />} />
+        <Route path="purchase-orders" element={<PurchaseOrders />} />
+        <Route path="purchase-orders/:id" element={<PurchaseOrderDetail />} />
         <Route path="contracts" element={<Contracts />} />
         <Route path="contracts/:id" element={<ContractDetail />} />
         <Route path="suppliers" element={<Suppliers />} />

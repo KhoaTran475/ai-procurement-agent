@@ -1,15 +1,34 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Link, NavLink, useLocation } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
+import { Clock } from 'lucide-react'
+import { getBusinessDate } from '../api/system'
 import Badge from './Badge'
+import { fmtBizDate } from './format'
 import { useAuthStore } from '../store/authStore'
 
 export const Sidebar: React.FC = () => {
   const { user, logout } = useAuthStore()
   const location = useLocation()
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [nowTime, setNowTime] = useState<string>(() => new Date().toLocaleTimeString('vi-VN', { hour12: false }))
   const menuButtonRef = useRef<HTMLButtonElement | null>(null)
   const firstNavRef = useRef<HTMLAnchorElement | null>(null)
   const wasOpenRef = useRef(false)
+
+  const { data: bizDateCtx } = useQuery({
+    queryKey: ['business-date'],
+    queryFn: getBusinessDate,
+    staleTime: 60_000,
+    enabled: Boolean(user),
+  })
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowTime(new Date().toLocaleTimeString('vi-VN', { hour12: false }))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   useEffect(() => {
     setDrawerOpen(false)
@@ -98,11 +117,17 @@ export const Sidebar: React.FC = () => {
             >
               Sổ cái tồn kho
             </NavLink>
+            <NavLink to="/inventory" className={navItemClass}>
+              Kho hàng & Tồn kho
+            </NavLink>
             <NavLink to="/agent" className={navItemClass}>
               Bàn điều phối Agent
             </NavLink>
             <NavLink to="/requests" className={navItemClass}>
               Phiếu đề xuất
+            </NavLink>
+            <NavLink to="/purchase-orders" className={navItemClass}>
+              Đơn mua hàng (PO)
             </NavLink>
             <NavLink to="/contracts" className={navItemClass}>
               Hồ sơ hợp đồng
@@ -139,6 +164,22 @@ export const Sidebar: React.FC = () => {
 
       {/* 4. Spacer */}
       <div className="flex-1" />
+
+      {/* 4.5. Đồng hồ ngày nghiệp vụ (mốc 2016) */}
+      {bizDateCtx && (
+        <div className="mx-5 mb-3 px-3 py-2 rounded-sm bg-card/[0.08] border border-card/15 font-mono text-[11px] space-y-0.5">
+          <div className="flex items-center justify-between text-card/60 text-[10px] uppercase tracking-wider">
+            <span className="inline-flex items-center gap-1">
+              <Clock className="w-3 h-3" /> Ngày nghiệp vụ
+            </span>
+            <span>{bizDateCtx.mode === 'SIMULATION' ? 'MÔ PHỎNG' : 'LIVE'}</span>
+          </div>
+          <div className="text-card font-semibold tabular-nums flex items-center justify-between">
+            <span>{fmtBizDate(bizDateCtx.business_date)}</span>
+            <span className="text-card/70 text-[10px]">{nowTime}</span>
+          </div>
+        </div>
+      )}
 
       {/* 5. User block & 6. Footer note */}
       <div className="px-5 py-4 border-t border-card/10 space-y-3">

@@ -71,7 +71,8 @@ def get_supplier_quotes(
             ORDER BY supplier_id, period_end DESC
         ) se ON se.supplier_id = sq.supplier_id
         LEFT JOIN quote_price_breaks qpb ON qpb.quote_id = sq.id
-        WHERE sq.product_id = %(p)s
+        WHERE s.is_active = TRUE
+          AND sq.product_id = %(p)s
           AND (sq.location_id = %(l)s OR sq.location_id IS NULL)
           AND sq.valid_from <= %(as_of_date)s
           AND (sq.valid_to IS NULL OR sq.valid_to >= %(as_of_date)s)
@@ -80,13 +81,19 @@ def get_supplier_quotes(
     rows = execute_sql(sql, {"p": p_id, "l": l_id, "as_of_date": effective_date})
     if not rows:
         prior_rows = execute_sql(
-            "SELECT MAX(valid_from) AS latest_from FROM supplier_quotes WHERE product_id = %(p)s AND valid_from <= %(d)s",
+            """SELECT MAX(sq.valid_from) AS latest_from
+               FROM supplier_quotes sq
+               JOIN suppliers s ON s.id = sq.supplier_id
+               WHERE s.is_active = TRUE AND sq.product_id = %(p)s AND sq.valid_from <= %(d)s""",
             {"p": p_id, "d": effective_date},
         )
         fallback_date = str(prior_rows[0]["latest_from"]) if prior_rows and prior_rows[0]["latest_from"] else None
         if not fallback_date:
             any_rows = execute_sql(
-                "SELECT MAX(valid_from) AS latest_from FROM supplier_quotes WHERE product_id = %(p)s",
+                """SELECT MAX(sq.valid_from) AS latest_from
+                   FROM supplier_quotes sq
+                   JOIN suppliers s ON s.id = sq.supplier_id
+                   WHERE s.is_active = TRUE AND sq.product_id = %(p)s""",
                 {"p": p_id},
             )
             fallback_date = str(any_rows[0]["latest_from"]) if any_rows and any_rows[0]["latest_from"] else None

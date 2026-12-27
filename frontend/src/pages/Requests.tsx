@@ -2,8 +2,10 @@ import React, { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
-import { AlertTriangle, Bot, Eye, FileStack, LayoutDashboard, Send } from 'lucide-react'
+import { AlertTriangle, Bot, Eye, FileStack, Layers, LayoutDashboard, Send } from 'lucide-react'
 import {
+  consolidatePurchaseRequest,
+  getConsolidationCandidates,
   getRecommendationAcceptanceStats,
   getRequests,
   submitRequest,
@@ -15,7 +17,7 @@ import PageHeader from '../components/PageHeader'
 import Spinner from '../components/Spinner'
 import { fmtAuditTime, fmtCleanPercent } from '../components/format'
 import { useAuthStore } from '../store/authStore'
-import type { PurchaseRequest } from '../types'
+import type { ConsolidationCandidateGroup, PurchaseRequest } from '../types'
 
 const PAGE_SIZE = 15
 
@@ -80,8 +82,38 @@ export const Requests: React.FC = () => {
   const [page, setPage] = useState<number>(1)
   const [submittingId, setSubmittingId] = useState<number | null>(null)
   const [reasonsModalOpen, setReasonsModalOpen] = useState<boolean>(false)
+  const [consolidateOpen, setConsolidateOpen] = useState<boolean>(false)
 
   const canViewAcceptanceStats = user?.role === 'ADMIN' || user?.role === 'MANAGER'
+
+  const { data: consolidationData, isLoading: loadingConsolidation } = useQuery({
+    queryKey: ['pr-consolidation-candidates'],
+    queryFn: getConsolidationCandidates,
+    enabled: consolidateOpen,
+  })
+
+  const consolidatePrMutation = useMutation({
+    mutationFn: (g: ConsolidationCandidateGroup) =>
+      consolidatePurchaseRequest({
+        supplier_id: g.supplier_id,
+        items: g.lines.map((l) => ({
+          product_id: l.product_id,
+          location_id: l.location_id,
+          qty: l.qty,
+          alert_id: l.alert_id,
+        })),
+      }),
+    onSuccess: (res) => {
+      const d = res.data
+      toast.success(`Đã tạo phiếu mua gộp ${d.code} (${d.sku_count} SKU)!`)
+      setConsolidateOpen(false)
+      queryClient.invalidateQueries({ queryKey: ['requests'] })
+      if (d?.id) navigate(`/requests/${d.id}`)
+    },
+    onError: (err: any) => {
+      toast.error(err?.response?.data?.detail || 'Không thể tạo phiếu mua gộp.')
+    },
+  })
 
   const { data: acceptanceStats } = useQuery({
     queryKey: ['recommendation-acceptance'],
@@ -166,6 +198,18 @@ export const Requests: React.FC = () => {
         eyebrow="Sổ cái phiếu đề xuất mua hàng · Human-in-the-loop"
         title="Hồ sơ phiếu đề xuất mua hàng"
         description="Quản lý vòng đời phê duyệt phiếu từ trạng thái Nháp do AI tạo đến khi Quản lý đóng dấu Đã duyệt."
+        actions={
+          canSubmit ? (
+            <button
+              type="button"
+              onClick={() => setConsolidateOpen(true)}
+              className="btn-secondary inline-flex items-center gap-1.5 text-xs"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Gộp nhiều SKU cùng NCC
+            </button>
+          ) : undefined
+        }
       />
 
       {/* F5: Tỉ lệ giữ khuyến nghị của Agent (chỉ ADMIN / MANAGER) */}
@@ -641,6 +685,76 @@ export const Requests: React.FC = () => {
                 </div>
                 <div className="text-ink-2 break-words">
                   Lý do: <span className="text-ink">{chg.reason}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
+
+      {/* Modal Gộp nhiều SKU thiếu hàng cùng NCC (Multi-SKU PR) */}
+      <Modal
+        isOpen={consolidateOpen}
+        onClose={() => setConsolidateOpen(false)}
+        title="Gộp nhiều SKU thiếu hàng cùng Nhà cung cấp"
+      >
+        {loadingConsolidation ? (
+          <div className="py-8 flex justify-center">
+            <Spinner />
+          </div>
+        ) : !(consolidationData?.groups?.length > 0) ? (
+          <p className="text-xs text-ink-3 py-4">
+            Hiện không có nhóm nào từ 2 SKU thiếu hàng (OPEN) trở lên dùng chung một nhà cung cấp.
+          </p>
+        ) : (
+          <div className="space-y-3">
+            {(consolidationData.groups as ConsolidationCandidateGroup[]).map((g) => (
+              <div key={g.supplier_id} className="border border-rule rounded-sm p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-semibold text-ink">
+                      {g.supplier_name}{' '}
+                      <span className="font-mono text-ink-3">({g.supplier_code})</span>
+                    </div>
+                    <div className="font-mono text-[11px] text-ink-2">
+                      {g.sku_count} SKU · Tổng SL: <strong>{g.combined_qty}</strong> đv (MOQ: {g.order_moq}{' '}
+                      {g.moq_met ? '✓ Đạt' : `· Thiếu ${g.moq_shortfall}`})
+                      {g.unlocked_discount_pct > 0 && (
+                        <span className="text-low font-semibold"> · Chiết khấu {g.unlocked_discount_pct}%</span>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={consolidatePrMutation.isPending}
+                    onClick={() => consolidatePrMutation.mutate(g)}
+                    className="btn-primary text-xs"
+                  >
+                    Tạo phiếu gộp
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {g.lines.map((l) => (
+                    <span
+                      key={`${l.product_id}-${l.location_id}`}
+                      className="font-mono text-[11px] px-2 py-0.5 bg-sunk border border-rule rounded-sm"
+                    >
+                      {l.sku_code}@{l.store_code} × {l.qty}
+                    </span>
+                  ))}
+                </div>
+                <div className="flex items-center justify-between font-mono text-[11px] pt-1 border-t border-rule/60">
+                  <span className="text-ink-3">
+                    Đặt lẻ: <Money value={g.standalone_total} currency={g.currency} size="sm" />
+                  </span>
+                  <span className="text-ink font-semibold">
+                    Đặt gộp: <Money value={g.consolidated_total} currency={g.currency} size="sm" />
+                    {g.savings_amount > 0 && (
+                      <span className="text-low ml-1.5">
+                        (Tiết kiệm <Money value={g.savings_amount} currency={g.currency} size="sm" />)
+                      </span>
+                    )}
+                  </span>
                 </div>
               </div>
             ))}

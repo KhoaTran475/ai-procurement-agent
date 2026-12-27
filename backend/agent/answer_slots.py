@@ -272,7 +272,8 @@ def format_excess_reason(rk: Optional[Dict[str, Any]]) -> Optional[str]:
     dos_s = _fmt_int(dos_v) if dos_v.is_integer() else _fmt_1d(dos_v)
     is_high = str(rk.get("risk_level") or "").upper() == "HIGH"
     thresh = int(
-        get_setting("alerts.excess_high_days") if is_high else get_setting("alerts.excess_medium_days")
+        rk.get("excess_threshold_days")
+        or (get_setting("alerts.excess_high_days") if is_high else get_setting("alerts.excess_medium_days"))
     )
     out_txt = _fmt_1d(rk.get("order_up_to") if rk.get("order_up_to") is not None else 0.0)
     return (

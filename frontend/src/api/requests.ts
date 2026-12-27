@@ -299,6 +299,7 @@ export const getRequest = async (id: number) => {
       raw.min_reason_chars !== undefined && raw.min_reason_chars !== null
         ? Number(raw.min_reason_chars)
         : null,
+    linked_pos: Array.isArray(raw.linked_pos) ? raw.linked_pos : [],
   }
 
   return { ...res, data: detail }
@@ -327,6 +328,15 @@ export const rejectRequest = (id: number, reason: string) =>
 export const reviseRequest = (id: number, reason: string) =>
   client.post(`/requests/${id}/revise`, { reason })
 
+export const cancelRequest = (id: number, reason: string) =>
+  client.post(`/requests/${id}/cancel`, { reason })
+
+export const editRequestLine = (
+  id: number,
+  lineId: number,
+  body: { qty?: number; supplier_id?: number; quote_id?: number; reason: string }
+) => client.patch(`/requests/${id}/lines/${lineId}`, body)
+
 export const lookupRequestIdsByCodes = async (codes: string[]): Promise<Record<string, number>> => {
   const unique = Array.from(new Set(codes.map((c) => c.trim().toUpperCase()).filter(Boolean)))
   if (unique.length === 0) return {}
@@ -335,3 +345,14 @@ export const lookupRequestIdsByCodes = async (codes: string[]): Promise<Record<s
   })
   return res.data?.items || {}
 }
+
+export const getConsolidationCandidates = async () => {
+  const res = await client.get('/requests/consolidation-candidates')
+  return res.data
+}
+
+export const consolidatePurchaseRequest = (body: {
+  supplier_id: number
+  items: Array<{ product_id: number; location_id: number; qty: number; alert_id?: number }>
+  summary?: string
+}) => client.post('/requests/consolidate', body)

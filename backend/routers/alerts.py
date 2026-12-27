@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from backend.core.business_date import get_active_forecast_run
+from backend.core.business_date import get_active_forecast_run, resolve_business_date
 from backend.core.database import execute_sql, get_db, text
 from backend.core.lead_time import preload_scan_cache
 from backend.core.security import get_current_user, require_role
@@ -13,9 +13,136 @@ from backend.agent.tools.stock_risk import get_stock_risk
 
 router = APIRouter(prefix="/api/alerts", tags=["Stock Alerts"])
 
+_SEVERITY_RANK: Dict[str, int] = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
+
 
 class DismissRequest(BaseModel):
     reason: Optional[str] = Field(None, description="Lý do hủy/bỏ qua cảnh báo")
+    snooze_days: int = Field(7, ge=1, le=90, description="Số ngày tạm ẩn cảnh báo tính từ ngày nghiệp vụ")
+
+
+def _parse_alert_details(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _is_snoozed_dismissal(
+    dismissed_row: Optional[Dict[str, Any]],
+    biz_date_str: str,
+    new_alert_type: str,
+    new_severity: str,
+) -> bool:
+    """Trả về True nếu cảnh báo DISMISSED vẫn còn trong hạn snooze và mức rủi ro không tăng nặng."""
+    if not dismissed_row:
+        return False
+    det = _parse_alert_details(dismissed_row.get("details"))
+    dismissal = det.get("dismissal")
+    if not isinstance(dismissal, dict):
+        return False
+    snooze_until = str(dismissal.get("snooze_until") or "")[:10]
+    cur_biz = str(biz_date_str or "")[:10]
+    if not snooze_until or not cur_biz or cur_biz > snooze_until:
+        return False
+
+    old_type = str(dismissal.get("alert_type_at_dismiss") or dismissed_row.get("alert_type") or "").upper()
+    old_sev = str(dismissal.get("severity_at_dismiss") or dismissed_row.get("severity") or "").upper()
+    if str(new_alert_type).upper() != old_type:
+        return False
+    if _SEVERITY_RANK.get(str(new_severity).upper(), 0) > _SEVERITY_RANK.get(old_sev, 0):
+        return False
+    return True
+
+
+def sync_alert_for_pair(product_id: int, location_id: int) -> Optional[Dict[str, Any]]:
+    """Đồng bộ tức thì trạng thái stock_alerts cho 1 cặp (product_id, location_id) sau khi đổi tồn kho/nhập kho."""
+    try:
+        risk = get_stock_risk(int(product_id), int(location_id))
+    except Exception:
+        return None
+    if not isinstance(risk, dict) or "error" in risk:
+        return None
+
+    eff_ver = get_current_settings_version()
+    risk_level = risk.get("risk_level", "NONE")
+    alert_type = risk.get("risk_type", "SHORTAGE")
+    if alert_type not in ("SHORTAGE", "EXCESS"):
+        alert_type = "SHORTAGE"
+
+    with get_db() as session:
+        existing = session.execute(
+            text(
+                """SELECT id FROM stock_alerts
+                   WHERE product_id = %(p)s AND location_id = %(l)s AND status IN ('OPEN', 'IN_REVIEW')
+                   ORDER BY id DESC LIMIT 1"""
+            ),
+            {"p": int(product_id), "l": int(location_id)},
+        ).cursor.fetchone()
+
+        if risk_level == "NONE":
+            if existing:
+                session.execute(
+                    text("UPDATE stock_alerts SET status = 'RESOLVED', settings_version = %(sver)s WHERE id = %(id)s"),
+                    {"sver": eff_ver, "id": int(existing["id"])},
+                )
+            return {"status": "RESOLVED", "risk_level": "NONE"}
+
+        proj_date = None if alert_type == "EXCESS" else risk.get("projected_stockout_date")
+        on_hand_val = risk.get("on_hand", 0)
+        on_order_val = risk.get("on_order", 0)
+        details = {
+            "on_hand": on_hand_val,
+            "reorder_point": risk.get("reorder_point", 0),
+            "days_of_cover": risk.get("days_of_cover", 0),
+            "on_hand_cover_days": risk.get("days_of_cover", 0),
+            "days_of_supply": risk.get("days_of_supply"),
+            "days_of_supply_display": risk.get("days_of_supply_display"),
+            "excess_qty": risk.get("excess_qty", 0),
+            "reduce_qty": risk.get("reduce_qty", 0),
+            "suggested_action": risk.get("suggested_action"),
+            "avg_daily_demand": risk.get("avg_daily_demand_28d", 0),
+            "on_order": on_order_val,
+            "net_inventory": risk.get("net_inventory", on_hand_val + on_order_val),
+            "lead_time_days": risk.get("lead_time_days"),
+            "lead_time_source": risk.get("lead_time_source"),
+            "recommended_option": risk.get("recommended_option"),
+            "default_supplier": risk.get("default_supplier"),
+            "mean_total_lead": risk.get("mean_total_lead"),
+            "safety_stock": risk.get("safety_stock", 0),
+            "order_up_to": risk.get("order_up_to", 0),
+            "recommended_qty": 0 if alert_type == "EXCESS" else risk.get("recommended_qty", 0),
+            "basis": risk.get("demand_basis"),
+            "forecast_run_id": risk.get("forecast_run_id"),
+            "safety_days": risk.get("safety_days"),
+            "risk_reason": risk.get("risk_reason"),
+            "qty_note": risk.get("qty_note"),
+        }
+        details_json = json.dumps(details, ensure_ascii=False)
+        if existing:
+            session.execute(
+                text(
+                    """UPDATE stock_alerts
+                       SET severity = %(sev)s, alert_type = %(atype)s, projected_date = %(pdate)s,
+                           details = %(det)s::jsonb, settings_version = %(sver)s, status = 'OPEN'
+                       WHERE id = %(id)s"""
+                ),
+                {"sev": risk_level, "atype": alert_type, "pdate": proj_date, "det": details_json, "sver": eff_ver, "id": int(existing["id"])},
+            )
+        else:
+            session.execute(
+                text(
+                    """INSERT INTO stock_alerts (product_id, location_id, alert_type, severity, projected_date, details, status, settings_version, detected_at)
+                       VALUES (%(p)s, %(l)s, %(atype)s, %(sev)s, %(pdate)s, %(det)s::jsonb, 'OPEN', %(sver)s, now())"""
+                ),
+                {"p": int(product_id), "l": int(location_id), "atype": alert_type, "sev": risk_level, "pdate": proj_date, "det": details_json, "sver": eff_ver},
+            )
+    return {"status": "OPEN", "alert_type": alert_type, "risk_level": risk_level}
 
 
 def get_alerts_settings_version() -> int:
@@ -123,10 +250,13 @@ def run_alert_scan_internal(settings_version: Optional[int] = None) -> Dict[str,
     scan_cache = preload_scan_cache()
     pair_order = scan_cache["pair_order"]
     open_alerts = scan_cache["open_alerts"]
-    scan_ctx = {"business_date": scan_cache["business_date"], "_scan_cache": scan_cache}
+    dismissed_alerts = scan_cache.get("dismissed_alerts") or {}
+    biz_date_str = str(scan_cache["business_date"])
+    scan_ctx = {"business_date": biz_date_str, "_scan_cache": scan_cache}
 
     new_count = 0
     updated_count = 0
+    snoozed_skipped = 0
     severity_counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
     to_resolve: List[int] = []
     to_update: List[Dict[str, Any]] = []
@@ -148,12 +278,22 @@ def run_alert_scan_internal(settings_version: Optional[int] = None) -> Dict[str,
                 to_resolve.append(existing_id)
             continue
 
-        if risk_level in severity_counts:
-            severity_counts[risk_level] += 1
-
         alert_type = risk.get("risk_type", "SHORTAGE")
         if alert_type not in ("SHORTAGE", "EXCESS"):
             alert_type = "SHORTAGE"
+
+        existing_id = open_alerts.get((pid, lid))
+        if existing_id is None and _is_snoozed_dismissal(
+            dismissed_alerts.get((pid, lid)),
+            biz_date_str,
+            alert_type,
+            risk_level,
+        ):
+            snoozed_skipped += 1
+            continue
+
+        if risk_level in severity_counts:
+            severity_counts[risk_level] += 1
 
         proj_date = None if alert_type == "EXCESS" else risk.get("projected_stockout_date")
         on_hand_val = risk.get("on_hand", 0)
@@ -216,9 +356,29 @@ def run_alert_scan_internal(settings_version: Optional[int] = None) -> Dict[str,
             new_count += 1
 
     with get_db() as session:
+        if scan_cache.get("has_in_review"):
+            session.execute(
+                text(
+                    """UPDATE stock_alerts sa
+                       SET status = 'OPEN'
+                       WHERE sa.status = 'IN_REVIEW'
+                         AND NOT EXISTS (
+                             SELECT 1
+                             FROM purchase_requests pr
+                             JOIN purchase_request_lines prl ON prl.request_id = pr.id
+                             WHERE pr.status = 'PENDING_APPROVAL'
+                               AND EXISTS (SELECT 1 FROM purchase_request_options o WHERE o.purchase_request_id = pr.id)
+                               AND prl.product_id = sa.product_id
+                               AND prl.location_id = sa.location_id
+                         )"""
+                )
+            )
         for aid in to_resolve:
             session.execute(
-                text("UPDATE stock_alerts SET status = 'RESOLVED', settings_version = %(sver)s WHERE id = %(id)s AND status = 'OPEN'"),
+                text(
+                    "UPDATE stock_alerts SET status = 'RESOLVED', settings_version = %(sver)s "
+                    "WHERE id = %(id)s AND status IN ('OPEN', 'IN_REVIEW')"
+                ),
                 {"id": aid, "sver": eff_ver},
             )
         for upd in to_update:
@@ -248,6 +408,7 @@ def run_alert_scan_internal(settings_version: Optional[int] = None) -> Dict[str,
         "scanned": len(pair_order),
         "new_alerts": new_count,
         "updated_alerts": updated_count,
+        "snoozed_skipped": snoozed_skipped,
         "alerts_by_severity": severity_counts,
         "settings_version": eff_ver,
     }
@@ -316,25 +477,79 @@ def rescan_alerts(
     }
 
 
-@router.put("/{id}/dismiss", summary="Bỏ qua cảnh báo (DISMISSED)")
+@router.put("/{id}/dismiss", summary="Bỏ qua cảnh báo (DISMISSED) kèm lý do và thời hạn tạm ẩn")
 def dismiss_alert(
     id: int,
     body: DismissRequest = DismissRequest(),
     current_user: Dict[str, Any] = Depends(require_role("MANAGER", "ADMIN")),
 ):
-    rows = execute_sql(
-        "SELECT id, status FROM stock_alerts WHERE id = %(id)s",
-        {"id": id},
-    )
-    if not rows:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Không tìm thấy cảnh báo với id={id}",
+    clean_reason = body.reason.strip() if isinstance(body.reason, str) and body.reason.strip() else None
+    biz_date = resolve_business_date()
+    snooze_until = (biz_date + dt.timedelta(days=int(body.snooze_days))).isoformat()
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    with get_db() as session:
+        row = session.execute(
+            text(
+                """SELECT id, product_id, location_id, alert_type, severity, status, details
+                   FROM stock_alerts
+                   WHERE id = %(id)s
+                   FOR UPDATE"""
+            ),
+            {"id": id},
+        ).cursor.fetchone()
+        if not row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Không tìm thấy cảnh báo với id={id}",
+            )
+        if row["status"] == "RESOLVED":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Không thể bỏ qua cảnh báo đã được xử lý (RESOLVED)",
+            )
+
+        det = _parse_alert_details(row.get("details"))
+        dismissal = {
+            "reason": clean_reason,
+            "dismissed_by": int(current_user["id"]),
+            "dismissed_at": now_iso,
+            "business_date": biz_date.isoformat(),
+            "snooze_days": int(body.snooze_days),
+            "snooze_until": snooze_until,
+            "severity_at_dismiss": row["severity"],
+            "alert_type_at_dismiss": row["alert_type"],
+        }
+        det["dismissal"] = dismissal
+
+        session.execute(
+            text(
+                """UPDATE stock_alerts
+                   SET status = 'DISMISSED',
+                       details = %(details)s::jsonb
+                   WHERE id = %(id)s"""
+            ),
+            {"id": id, "details": json.dumps(det, ensure_ascii=False)},
+        )
+        session.execute(
+            text(
+                """INSERT INTO audit_logs
+                     (actor_type, actor_id, action, entity, entity_id, before_data, after_data)
+                   VALUES ('USER', %(uid)s, 'ALERT_DISMISS', 'stock_alerts', %(eid)s, %(before)s::jsonb, %(after)s::jsonb)"""
+            ),
+            {
+                "uid": int(current_user["id"]),
+                "eid": id,
+                "before": json.dumps({"status": row["status"]}, ensure_ascii=False),
+                "after": json.dumps({"status": "DISMISSED", **dismissal}, ensure_ascii=False),
+            },
         )
 
-    execute_sql(
-        "UPDATE stock_alerts SET status = 'DISMISSED' WHERE id = %(id)s",
-        {"id": id},
-    )
-    return {"message": "Đã bỏ qua cảnh báo thành công", "id": id, "status": "DISMISSED"}
+    return {
+        "message": "Đã bỏ qua cảnh báo thành công",
+        "id": id,
+        "status": "DISMISSED",
+        "reason": clean_reason,
+        "snooze_until": snooze_until,
+    }
 

@@ -20,17 +20,24 @@ GRANT USAGE ON SCHEMA public TO agent_svc;
 -- Agent được đọc dữ liệu để phân tích
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO agent_svc;
 
--- Agent được ghi: nhật ký chạy, gọi công cụ, cảnh báo, phiếu đề xuất và dòng phiếu
+-- Agent được ghi: nhật ký chạy, gọi công cụ, cảnh báo, phiếu đề xuất, dòng phiếu và phương án
 GRANT INSERT ON agent_runs, agent_tool_calls, stock_alerts,
-                purchase_requests, purchase_request_lines TO agent_svc;
+                purchase_requests, purchase_request_lines, purchase_request_options TO agent_svc;
 GRANT UPDATE (status, total_value, summary, submitted_at)
     ON purchase_requests TO agent_svc;
+GRANT UPDATE (is_selected, compliance_status)
+    ON purchase_request_options TO agent_svc;
 GRANT UPDATE (status, finished_at, output_summary, tokens_in, tokens_out, cost_usd)
     ON agent_runs TO agent_svc;
 GRANT UPDATE (status) ON stock_alerts TO agent_svc;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO agent_svc;
 
--- Chặn tường minh: agent không được ghi đơn mua thực tế, không sửa hay xóa nhật ký quyết định
+-- Chặn tường minh: agent không được ghi đơn mua thực tế, phiếu nhập kho, không sửa hay xóa nhật ký quyết định
 REVOKE INSERT, UPDATE, DELETE ON purchase_orders FROM agent_svc;
+REVOKE INSERT, UPDATE, DELETE ON purchase_order_lines FROM agent_svc;
+REVOKE INSERT, UPDATE, DELETE ON goods_receipts FROM agent_svc;
+REVOKE INSERT, UPDATE, DELETE ON goods_receipt_lines FROM agent_svc;
+REVOKE INSERT, UPDATE, DELETE ON store_transfers FROM agent_svc;
+REVOKE INSERT, UPDATE, DELETE ON category_budgets FROM agent_svc;
 REVOKE INSERT, UPDATE, DELETE ON request_decisions FROM agent_svc;
 REVOKE INSERT, UPDATE, DELETE ON audit_logs FROM agent_svc;
